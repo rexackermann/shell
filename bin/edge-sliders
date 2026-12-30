@@ -2,7 +2,12 @@
 import asyncio, atexit, json, math, os, shutil, socket, subprocess, sys, threading, time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from evdev import InputDevice, UInput, ecodes as e, list_devices
+try:
+    from evdev import InputDevice, UInput, ecodes as e, list_devices
+except ImportError:
+    sys.exit("edge-sliders: %s cannot import evdev\n"
+             "Fix:  sudo dnf install python3-evdev\n"
+             "If it is already installed, run the script with /usr/bin/python3" % sys.executable)
 
 DEBUG = True  # set False once everything works (quiets the journal)
 GRAB = (
@@ -3292,6 +3297,120 @@ def _macro_action(count):
     elif act == "cycle":
         cycle_macro()
 
+
+
+# ---- setup checks (patch) ----
+UDEV_FIX = """sudo tee /etc/udev/rules.d/60-uinput.rules <<'EOF'
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+EOF
+sudo tee /etc/udev/rules.d/70-edge-sliders.rules <<'EOF'
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHPAD}=="1", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHSCREEN}=="1", TAG+="uaccess"
+EOF
+sudo modprobe uinput
+sudo udevadm control --reload
+sudo udevadm trigger
+# then log out and back in if it still fails"""
+
+
+def warn(msg):
+    print("edge-sliders: " + msg, file=sys.stderr, flush=True)
+    if shutil.which("notify-send"):
+        fire(["notify-send", "-a", "edge-sliders", "edge-sliders", msg])
+
+
+def _touchpad_locked():
+    for n in os.listdir("/sys/class/input"):
+        if not n.startswith("event"):
+            continue
+        try:
+            with open("/sys/class/input/%s/device/name" % n) as f:
+                name = f.read().lower()
+        except OSError:
+            continue
+        if "touchpad" in name and not os.access("/dev/input/" + n, os.R_OK):
+            return True
+    return False
+
+
+def check_setup():
+    need = {"brightnessctl": "brightnessctl", "wpctl": "wireplumber",
+            "playerctl": "playerctl", "busctl": "systemd",
+            "notify-send": "libnotify", "spectacle": "spectacle",
+            "qdbus-qt6": "qt6-qttools", "rofi": "rofi",
+            "wl-paste": "wl-clipboard"}
+    pkgs = [p for c, p in need.items() if not shutil.which(c)]
+    if not shutil.which("ffmpeg"):
+        pkgs.append("ffmpeg-free")
+    gtk = subprocess.run(
+        [sys.executable, "-c",
+         "import cairo, gi; gi.require_version('Gtk', '3.0'); "
+         "gi.require_version('GtkLayerShell', '0.1')"],
+        capture_output=True)
+    if gtk.returncode != 0:
+        pkgs += ["python3-gobject", "python3-cairo", "gtk3", "gtk-layer-shell"]
+    if pkgs:
+        warn("missing packages. Fix:\n  sudo dnf install " + " ".join(pkgs))
+    if not os.access("/dev/uinput", os.W_OK) or _touchpad_locked():
+        warn("no access to input devices. Fix:\n" + UDEV_FIX)
+
+
+_orig_main = main
+
+
+def main():
+    check_setup()
+    _orig_main()
+
+
+_orig_slider_job = _slider_job
+_last_bright_warn = [-99.0]
+
+
+def _slider_job(mode, d):
+    if mode != "top":
+        return _orig_slider_job(mode, d)
+    with PEND_LOCK:
+        PEND["n"] -= 1
+        last = PEND["n"] == 0
+    cmd = ["brightnessctl", "-c", "backlight", "set", "3%+" if d > 0 else "3%-"]
+    err = None
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+        if r.returncode != 0:
+            err = ("brightness failed: %s\nCheck: brightnessctl -l -c backlight\n"
+                   "If it is a permission error: sudo usermod -aG video $USER, "
+                   "then log out and in" % r.stderr.strip())
+    except FileNotFoundError:
+        err = "brightnessctl not installed. Fix: sudo dnf install brightnessctl"
+    except subprocess.SubprocessError as ex:
+        err = "brightness failed: %s" % ex
+    if err:
+        if time.monotonic() - _last_bright_warn[0] > 10:
+            _last_bright_warn[0] = time.monotonic()
+            warn(err)
+    elif last:
+        pct = read_brightness()
+        if pct is not None:
+            osd_value("brightnessChanged", pct)
+
+
+def _clipboard():
+    for cmd in (["wl-paste", "-n"], ["xclip", "-selection", "clipboard", "-o"],
+                ["xsel", "-b", "-o"]):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    return None
+
+
+def _macro_show_osd(kind):
+    total, idx, (name, _cmd) = _macro_summary()
+    if total:
+        osd("%s %d/%d: %s" % ("Ran" if kind == "ran" else "Macro", idx + 1, total, name))
 
 
 __DOCS_MD__ = r'''
