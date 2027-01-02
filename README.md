@@ -12,7 +12,7 @@ Neon prompt · distro/CPU-aware segments · incognito history · optional-deps t
   <img alt="last commit" src="https://img.shields.io/github/last-commit/rexackermann/shell?style=for-the-badge">
 </p>
 
-<p align="center"><code>v31</code> · 5,457 lines · 85 code blocks · 126 functions · 90 aliases</p>
+<p align="center"><code>v31</code> · 5,453 lines · 85 code blocks · 126 functions · 90 aliases</p>
 
 > GitHub does not render Org files directly, so this README is **generated from
 > [`zshrc.org`](zshrc.org)** by CI on every push. The sections below are that file, collapsed.
@@ -575,10 +575,6 @@ if (( $+commands[kubectl] )); then
   source <(kubectl completion zsh) 2>/dev/null || true
   (( $+functions[compdef] )) && compdef k=kubectl 2>/dev/null || true
 fi
-
-# Atuin installs to ~/.atuin/bin. Put it on PATH before the command check below,
-# or the integration silently never loads.
-[[ -d $HOME/.atuin/bin ]] && path=("$HOME/.atuin/bin" $path)
 
 # Atuin — structured searchable command history.
 if (( $+commands[atuin] )); then
@@ -5317,9 +5313,9 @@ The content-aware `cat` now uses signature checks, libmagic MIME detection, SVG 
 
 `shell-doctor` now reports core utilities, optional integrations, and the tools used by `cat`; `shell-doctor --cat` focuses on preview dependencies, `--deps` shows the dependency report, and `--probe` tests Kitty graphics support in the current interactive terminal. It is read-only and never installs packages.
 
-### v31 · Atuin on PATH, kitty TERM, prompt bootstrap check & zim install in setup.sh
+### v31 · kitty TERM, prompt bootstrap check & zim install in setup.sh
 
-Atuin's bin directory is now added to PATH before its integration is checked, so Ctrl-R history search loads even when the installer's env line is missing. Inside kitty the shell sets TERM=xterm-kitty explicitly; other terminals keep the TERM they set. shell-doctor now reports whether the zim bootstrap and Powerlevel10k are present and loaded, so a missing prompt shows up at a glance. setup.sh installs zim itself and runs zimfw against the repo's zimrc; it no longer depends on a first-launch bootstrap that never downloaded zim.
+Inside kitty the shell sets TERM=xterm-kitty explicitly; other terminals keep the TERM they set. Atuin is deliberately not put on PATH: doing so started its zsh hooks at every launch and left the prompt waiting for one extra Enter. Ctrl-R uses the native search. shell-doctor now reports whether the zim bootstrap and Powerlevel10k are present and loaded, so a missing prompt shows up at a glance. setup.sh installs zim itself and runs zimfw against the repo's zimrc; it no longer depends on a first-launch bootstrap that never downloaded zim.
 
 ### Compatibility audit
 

@@ -243,10 +243,6 @@ if (( $+commands[kubectl] )); then
   (( $+functions[compdef] )) && compdef k=kubectl 2>/dev/null || true
 fi
 
-# Atuin installs to ~/.atuin/bin. Put it on PATH before the command check below,
-# or the integration silently never loads.
-[[ -d $HOME/.atuin/bin ]] && path=("$HOME/.atuin/bin" $path)
-
 # Atuin — structured searchable command history.
 if (( $+commands[atuin] )); then
   export ATUIN_NOBIND="${ATUIN_NOBIND:-true}"
