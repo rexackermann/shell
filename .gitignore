@@ -14,3 +14,4 @@ random_seed
 /.zshrc_private
 /.zsh_history
 *.elc
+.zcompdump*
