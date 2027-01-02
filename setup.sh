@@ -9,6 +9,7 @@ export XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
 export XDG_STATE_HOME=${XDG_STATE_HOME:-$HOME/.local/state}
 export XDG_CACHE_HOME=${XDG_CACHE_HOME:-$HOME/.cache}
 ZDOTDIR_TARGET=$XDG_CONFIG_HOME/zsh
+ZIM_HOME_DIR=${ZIM_HOME:-$XDG_DATA_HOME/zim}
 DO_PRIVATE=1
 ts=$(date +%s)
 
@@ -50,6 +51,18 @@ link_files() { # link <source-in-repo> <destination>
   echo "linked $dst -> $src"
 }
 
+install_zim() {
+  local zimfw="$ZIM_HOME_DIR/zimfw.zsh"
+  if [[ ! -r $zimfw ]]; then
+    mkdir -p "$ZIM_HOME_DIR"
+    curl -fsSL https://raw.githubusercontent.com/zimfw/zimfw/master/zimfw.zsh -o "$zimfw"
+  fi
+  # Run zim's own installer against the repo's zimrc. This installs the
+  # modules listed there (including powerlevel10k) and generates init.zsh.
+  ZDOTDIR=$ZDOTDIR_TARGET ZIM_HOME=$ZIM_HOME_DIR ZIM_CONFIG_FILE=$ZDOTDIR_TARGET/zimrc \
+    zsh "$zimfw" install
+}
+
 restore_private() {
   local gh=${GNUPGHOME:-$XDG_DATA_HOME/gnupg}
   command -v gpg >/dev/null 2>&1 || { echo "gpg not found; skipping history/private restore"; return 0; }
@@ -78,9 +91,10 @@ install_repo
 link_files home.zshenv "$HOME/.zshenv"
 link_files .profile    "$HOME/.profile"
 link_files .p10k.zsh   "$HOME/.p10k.zsh"
+install_zim
 ((DO_PRIVATE)) && restore_private
 termuxexec
 
 echo
-echo "Done. Start a new zsh: Zim and Powerlevel10k install themselves on first launch."
+echo "Done. Start a new shell with: exec zsh"
 echo "Config source of truth: $ZDOTDIR_TARGET/zshrc.org (regenerate with tools/tangle.py)."
