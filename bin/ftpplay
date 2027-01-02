@@ -1,818 +1,3126 @@
-#!/bin/bash
-
-# ==============================================================================
-# PROJECT: ftpplay (CircleFTP CLI Media Browser)
-# VERSION: 1.6.6 (STABLE)
-# AUTHOR:  Rex Ackermann (https://www.github.com/rexackermann)
-# ==============================================================================
-#
-# DESCRIPTION:
-#   A high-performance Terminal User Interface (TUI) for searching, browsing,
-#   and playing media from the CircleFTP API. Designed for movie enthusiasts
-#   who prefer the speed and aesthetics of a terminal over a web browser.
-#
-#   NEW in 1.6.6:
-#   - Smart Defaults: Automatically defaults to 'vlc' on Termux/Android for
-#     maximum stability out-of-the-box.
-#   - MPV-Android Support: Updated package targeting for mpvEx.
-#   - v1.6.6 Stable Release.
-#
-# SYSTEM REQUIREMENTS:
-#   - Linux (Ubuntu, Arch, Fedora, etc.)
-#   - Android (Termux)
-#   - Bash 4.4+
-#
-# DEPENDENCIES (Core):
-#   - curl: For interacting with the CircleFTP API.
-#   - jq:   For parsing complex JSON data from the API.
-#   - fzf:  The fuzzy finding engine used for all menus and selection lists.
-#   - mpv/vlc:  The media player used for high-quality video playback.
-#
-# DEPENDENCIES (Optional / Recommended):
-#   - chafa:    Required for high-resolution image previews in the terminal.
-#   - Kitty/Ghostty: Recommended terminals for hardware-accelerated image support.
-#
-# INSTALLATION:
-#   1. Copy this script to a folder in your PATH (e.g., /usr/local/bin/ftpplay).
-#   2. Give it execution permissions: chmod +x ftpplay
-#   3. Run it: ftpplay
-#
-# ==============================================================================
-
-# --- Environment Setup ---
-
-# Determine the absolute path of this script.
-# This logic is CRITICAL because 'fzf' will strictly call this script back
-# recursively to handle preview generation. It needs a reliable absolute path.
-SELF_PATH=$(realpath "$0")
-export SELF_PATH  # Exporting ensures subshells (like fzf previewer) inherit it.
-
-# --- Helper: fetch_category_data ---
-#
-# This internal function fetches all posts for a specific category ID.
-# It handles pagination automatically (up to 1000 pages or until empty).
-#
-# Arguments:
-#   $1: Category ID (integer)
-#
-# Output:
-#   Streams Tab-Separated Values (TSV) to stdout, formatted for 'fzf' consumption.
-#   Format: "Title [TAB] Link [TAB] ImageURL [TAB] ID [TAB] Description"
-fetch_category_data() {
-    local cat_id="$1"          # The ID of the category to browse
-    local current_page=1       # Start at page 1
-    local limit=50             # Fetch 50 posts per API call for speed
-    
-    # Loop indefinitely until we run out of pages
-    while true; do
-        # Construct the API endpoint URL with query parameters.
-        # We sort by 'createdAt' descending to show the newest additions first.
-        local url="http://new.circleftp.net:5000/api/posts?category=${cat_id}&page=${current_page}&limit=${limit}&sortBy=createdAt&order=desc"
-        
-        # Perform the HTTP GET request using curl.
-        # -s: Silent mode (no progress bar).
-        # --max-time 10: Fail if server takes longer than 10s (avoids hanging).
-        local json=$(curl -s --max-time 10 "$url")
-        
-        # Parse the JSON response using 'jq'.
-        # We perform a robust transformation to handle newlines/tabs in content
-        # which would otherwise break the TSV structure fzf relies on.
-        #
-        # Field Mapping:
-        # - title: The media title.
-        # - link: A reference link used for resolution later.
-        # - imageSm: The thumbnail URL.
-        # - metaData/summary: The plot description fields (API varies).
-        local batch_posts=$(echo "$json" | jq -r --argjson offset $(( (current_page - 1) * limit )) '.posts[] | 
-            "\(.title | gsub("[\t\n\r]"; " "))\t/content/\(.id)\thttp://new.circleftp.net:5000/uploads/\(.imageSm)\t\(.id)\t\(.metaData // .metadata // .description // .contentDescription // .summary // "No description." | tostring | gsub("[\t\n\r]"; " "))"' 2>/dev/null)
-        
-        # If the batch variable is empty, the API returned nothing or errored.
-        if [ -z "$batch_posts" ]; then break; fi
-        
-        # Output the processed batch to stdout
-        echo "$batch_posts"
-        
-        # Calculate how many items we actually got.
-        local count=$(echo "$batch_posts" | wc -l)
-        
-        # Optimization: If we received fewer items than the limit (50),
-        # we know we have reached the very last page. No need to query again.
-        if [ "$count" -lt "$limit" ]; then break; fi
-        
-        # Increment page counter for next iteration
-        current_page=$((current_page + 1))
-        
-        # Hard safety limit to prevent infinite loops on malformed APIs
-        if [ "$current_page" -gt 1000 ]; then break; fi
-    done
-}
-
-# --- Internal Command Dispatcher ---
-# To minimize latency and simplify deployment, this script is "poly-functional".
-# When called with certain flags, it behaves as a sub-process for fzf.
-
-if [[ "$1" == "--preview-handler" || "$1" == "--fetch-category-data" ]]; then
-
-    # Internal Hook: Data Fetching
-    # Called by browse_posts to background-fetch data into a file cache.
-    if [[ "$1" == "--fetch-category-data" ]]; then
-        fetch_category_data "$2"
-        exit 0
-    fi
-
-    # helper: fetch_external_metadata (NEW in 1.4.0)
-    #
-    # This advanced function attempts to find a synopsis for the media item.
-    # It uses a "Tiered Intelligence" approach:
-    # 1. Jikan API: Priority if title contains "Anime".
-    # 2. Wikipedia: General purpose, uses a "Plot Summary" search pivot.
-    # 3. DuckDuckGo: Final fallback for obscure matches.
-    #
-    # It also implements aggressive caching and "Junk Filtering" to avoid definitions.
-    fetch_external_metadata() {
-        local raw_title="$1"                                  # e.g., "Loki (TV Series 2021-)"
-        local cache_dir="$HOME/.cache/ftpplay/metadata"       # Permanent metadata cache
-        mkdir -p "$cache_dir"
-        
-        # 1. Clean Title and Extract Context
-        # We need to strip "dirty" metadata (quality tags, brackets) to get a clean search term.
-        
-        # Extract Year: Handles (2022) and raw "2020" year formats.
-        local year=$(echo "$raw_title" | grep -oE "\([0-9]{4}-?\)" | tr -d "()" | head -n 1)
-        [ -z "$year" ] && year=$(echo "$raw_title" | grep -oE "[0-9]{4}" | head -n 1)
-        
-        # Extract Type: "TV Series", "Movie", etc.
-        local type_tag=$(echo "$raw_title" | grep -oE "\((TV Series|Movie|Web Series).*\)" | tr -d "()" | head -n 1)
-        
-        # Generate 'clean_title' by stripping:
-        # - Content in brackets/parentheses
-        # - The year and everything after it
-        # - Quality tags (1080p, BluRay, etc.)
-        local clean_title=$(echo "$raw_title" | sed -E 's/(\(|\[).*//; s/[0-9]{4}.*//; s/(1080p|720p|WEB-DL|BluRay).*//i; s/ {2,}/ /; s/^ //; s/ $//')
-        
-        # Fallback: If stripping resulted in empty string (rare edge case), do a minimal strip.
-        [ -z "$clean_title" ] && clean_title=$(echo "$raw_title" | sed -E 's/\[.*\]//g; s/\(.*\)//g; s/ {2,}/ /g; s/^ //; s/ $//')
-        
-        # Define cache file path based on title + year
-        local cache_key=$(echo "$clean_title" | tr ' ' '_')
-        local cache_file="$cache_dir/$cache_key$( [ -n "$year" ] && echo "_$year").txt"
-        
-        # Check Cache logic
-        if [ -s "$cache_file" ]; then 
-            local cached_content=$(cat "$cache_file")
-            # Junk Filter: Check if the cached entry looks like a dictionary definition.
-            # If so, it's a "bad cache" (previous failed fetch), so we delete it and retry.
-            if [[ "$cached_content" == *" refers to"* || "$cached_content" == *" most often refers to"* || "$cached_content" == *" may refer to"* ]]; then
-                 rm "$cache_file"
-            else
-                 cat "$cache_file"; return
-            fi
-        fi
-        
-        local summary=""
-        
-        # 2. Tier 1: Jikan (Anime focus)
-        # If the title suggests anime, Jikan is the most accurate source.
-        if [[ "$raw_title" == *"Anime"* || "$raw_title" == *"Series"* ]]; then
-             summary=$(curl -s --max-time 3 "https://api.jikan.moe/v4/anime?q=${clean_title// /+}&limit=1" | jq -r '.data[0].synopsis' 2>/dev/null)
-             # Discard if it looks like a junk match (less than 50 chars)
-             [ ${#summary} -lt 50 ] && summary=""
-        fi
-        
-        # 3. Tier 2: Wikipedia (General) with Plot-Focused Search
-        if [ -z "$summary" ] || [ "$summary" == "null" ]; then
-             # Pivot Strategy: Instead of searching the title directly (which hits disambiguation pages),
-             # we search for "Title Year Type plot summary". This forces the search engine to find the media page.
-             local sr_query="${clean_title// /+} ${year} ${type_tag// /+} plot summary"
-             sr_query=$(echo "$sr_query" | sed 's/+$//; s/ /+/g')
-             
-             # Step A: Search Wikipedia to get the Page Title
-             local wiki_search=$(curl -s --max-time 2 "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${sr_query}&format=json" | jq -r '.query.search[0].title' 2>/dev/null)
-             
-             # Step B: Fetch the summary of that specific Page Title
-             if [ -n "$wiki_search" ] && [ "$wiki_search" != "null" ]; then
-                  summary=$(curl -s --max-time 2 "https://en.wikipedia.org/api/rest_v1/page/summary/${wiki_search// /_}" | jq -r '.extract' 2>/dev/null)
-             fi
-        fi
-        
-        # 4. Tier 3: DuckDuckGo (Final Fallback)
-        # If Wikipedia failed, try DDG instant answer API.
-        if [ -z "$summary" ] || [ "$summary" == "null" ] || [ ${#summary} -lt 50 ]; then
-             summary=$(curl -s --max-time 2 "https://api.duckduckgo.com/?q=${clean_title// /+}+${type_tag// /+}+plot+summary&format=json" | jq -r '.AbstractText' 2>/dev/null)
-        fi
-        
-        # 5. Validation Logic: Aggressive filter for dictionary/disambiguation junk
-        # If the result starts with "X refers to...", it's not a plot. Discard it.
-        if [[ "$summary" == *" refers to"* || "$summary" == *" most often refers to"* || "$summary" == *" may refer to"* || "$summary" == *" refers to:"* ]]; then
-             summary=""
-        fi
-
-        # 6. Save and Return
-        if [ -n "$summary" ] && [ "$summary" != "null" ] && [ ${#summary} -gt 35 ]; then
-             # Prefix with usage indicator and tee to cache file
-             echo "(Ext. Source) $summary" | tee "$cache_file"
-        fi
-    }
-
-    # Internal Hook: Image Preview Rendering
-    # FZF calls this for every item you highlight in the list.
-    if [[ "$1" == "--preview-handler" ]]; then
-        shift
-        # Arguments mapping from fzf's '{1} {2}...' syntax
-        # We explicitly map positional arguments to meaningful variable names.
-        SOURCE="$1"; TITLE="$2"; LINK="$3"; IMG_URL=$(echo "$4" | tr -d "'\""); PID="$5"; METADATA="$6"; WIDTH="$7"; HEIGHT="$8"
-        
-        # 1. Terminal Hardware Cleanup
-        # If using Kitty or Ghostty, we send an escape code to delete existing images.
-        # This prevents "ghosting" where old images persist under the new text.
-        if [[ "$TERM" == *"kitty"* || "$TERM" == *"ghostty"* ]]; then
-             printf '\e_Ga=d,d=a;\e\\' > /dev/tty
-        fi
-
-        # 2. Main Metadata Display (Top Portion)
-        # Display Title in Blue (Bold), Link in Blue (Normal)
-        echo -e "\033[1;34m$TITLE\033[0m"
-        echo -e "\033[34m$LINK\033[0m"
-        
-        # 3. Description Display (Above Image)
-        # We render this here so it fills the space above the image area.
-        echo -e "\n\033[1;30mDescription:\033[0m"
-        
-        DISP_DESC="$METADATA"
-        # Auto-Fill Logic (NEW in 1.4.0)
-        # If description is missing/null, try to fetch it externally using 'jq'.
-        if { [ -z "$METADATA" ] || [ "$METADATA" == "null" ] || [ "$METADATA" == "No description." ]; } && command -v jq &>/dev/null; then
-             DISP_DESC=$(fetch_external_metadata "$TITLE")
-        fi
-
-        # Render Description
-        if [ -n "$DISP_DESC" ] && [ "$DISP_DESC" != "null" ]; then
-            # Fold wraps the description to fit exactly within the preview pane's width
-            echo -e "\033[36m$DISP_DESC\033[0m" | fold -s -w "$((WIDTH - 2))" | head -n 5
-            DESC_LINES=6
-        else
-            echo -e "\033[36mNo description available.\033[0m"
-            DESC_LINES=2
-        fi
-        echo -e "" # Gap before image
-
-        # 4. Image Rendering Core
-        if [ -n "$IMG_URL" ] && [ "$IMG_URL" != "null" ]; then
-            PREVIEW_FILE="$SESSION_TMP/preview.jpg"
-            
-            # Normalize partial URLs: Add domain prefix if missing.
-            if [[ "$IMG_URL" != "http"* ]]; then
-                [[ "$IMG_URL" == "/uploads/"* || "$IMG_URL" == "uploads/"* ]] && IMG_URL="http://new.circleftp.net:5000/${IMG_URL#/}"
-            fi
-
-            # Download the image quietly using curl.
-            if curl -s -L --max-time 5 "$IMG_URL" -o "$PREVIEW_FILE"; then
-                # Only attempt rendering if 'chafa' is installed.
-                if [ -s "$PREVIEW_FILE" ] && command -v chafa &>/dev/null; then
-                    # Geometry Logic:
-                    # Calculate available height for the image by subtracting text space.
-                    # OFFSET = Title(1) + Link(1) + Gap(1) + DescHeader(1) + DescLines + Gap(1)
-                    OFFSET=$((4 + DESC_LINES))
-                    IMG_HEIGHT=$((HEIGHT - OFFSET))
-                    [ "$IMG_HEIGHT" -lt 5 ] && IMG_HEIGHT=5
-                    
-                    # Detect Terminal capabilities for best pixel format.
-                    FMT="symbols"; [[ "$TERM" == *"kitty"* || "$TERM" == *"ghostty"* ]] && FMT="kitty"
-                    
-                    # Draw the image (it will appear exactly below the description)
-                    chafa --format="$FMT" --size="${WIDTH}x${IMG_HEIGHT}" "$PREVIEW_FILE"
-                fi
-            fi
-        fi
-        exit 0
-    fi
+#!/bin/sh
+''':'
+# --- tiny shell shim: runs this file with Python 3 and explains what to install if it is missing ---
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "ftpplay needs Python 3.9 or newer, but python3 was not found. Install it with:" >&2
+  if   command -v pkg    >/dev/null 2>&1; then echo "  Termux:         pkg install python" >&2
+  elif command -v apt    >/dev/null 2>&1; then echo "  Debian/Ubuntu:  sudo apt install python3 python3-venv python3-pip" >&2
+  elif command -v pacman >/dev/null 2>&1; then echo "  Arch:           sudo pacman -S python python-pip" >&2
+  elif command -v dnf    >/dev/null 2>&1; then echo "  Fedora:         sudo dnf install python3 python3-pip" >&2
+  elif command -v brew   >/dev/null 2>&1; then echo "  macOS:          brew install python" >&2
+  else echo "  Download Python from https://www.python.org/downloads/" >&2; fi
+  exit 1
 fi
+python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)" 2>/dev/null || {
+  echo "ftpplay needs Python 3.9 or newer (found: $(python3 -V 2>&1)). Please upgrade Python." >&2; exit 1; }
+exec python3 "$0" "$@"
+'''
+from __future__ import annotations
 
-# --- State Management (JSON Persistence) ---
+__doc__ = """
+ftpplay 3.0 - CircleFTP browser for the terminal.
 
-# We store the latest played item and history in a hidden JSON file in the config dir.
-# This allows for session persistence across reboots.
-STATE_FILE="${HOME}/.config/ftpplay/state.json"
-mkdir -p "$(dirname "$STATE_FILE")"
+  ftpplay                 full-screen browser (categories, search, episodes, devices, cast remote)
+  ftpplay QUERY...        open the browser with a library search for QUERY
+  ftpplay -c              continue: play the next unwatched episode of the last show
+  ftpplay URL             play a direct file / CircleFTP link
+  ftpplay devices         find Chromecast / Google TV devices and choose a default
+  ftpplay index           build / update the local library index used for instant search
+  ftpplay doctor          check everything (Python, packages, API, players, TV) and say how to fix it
 
-# Initialize state if file is missing (create empty JSON structure)
-init_state() {
-    [ ! -f "$STATE_FILE" ] && echo '{"last_played": null, "history": []}' > "$STATE_FILE"
+First run creates a private virtualenv (~/.local/share/ftpplay/venv) and installs the UI and
+Chromecast libraries into it, so nothing touches your system Python.
+"""
+
+import argparse
+import json
+import os
+import re
+import hashlib
+import difflib
+from concurrent.futures import ThreadPoolExecutor
+import logging
+from collections import deque
+import html as _html
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+VERSION = "3.5.0"
+APP = "ftpplay"
+HOME = Path.home()
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / APP
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / APP
+DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local" / "share")) / APP
+VENV_DIR = DATA_DIR / "venv"
+PLAYLIST_DIR = HOME / ".ftpplay"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+STATE_FILE = CONFIG_DIR / "state.json"
+DEFAULT_API = "http://new.circleftp.net:5000"
+UA = "ftpplay/3"
+PIP_PACKAGES = ["textual>=1.0", "pychromecast>=13", "textual-image>=0.8", "pillow"]
+OPTIONAL_PACKAGES = ["textual-image>=0.8", "pillow"]   # posters; the app works without them
+CAST_PORT = 8009
+CACHE_TTL = 600  # seconds a category cache is considered fresh
+
+
+# ============================================================================
+# Small helpers
+# ============================================================================
+def have(cmd: str) -> bool:
+    return shutil.which(cmd) is not None
+
+
+def is_termux() -> bool:
+    return bool(os.environ.get("TERMUX_VERSION")) or sys.platform == "android" or Path("/data/data/com.termux").exists()
+
+
+def read_json(path: Path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path: Path, obj) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def fmt_time(sec) -> str:
+    try:
+        sec = int(sec or 0)
+    except (TypeError, ValueError):
+        return "0:00"
+    h, rem = divmod(max(sec, 0), 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def say(msg: str, kind: str = "info") -> None:
+    colors = {"info": "34", "ok": "32", "warn": "33", "err": "31"}
+    stream = sys.stderr if kind in ("warn", "err") else sys.stdout
+    stream.write(f"\033[1;{colors.get(kind, '34')}m[ftpplay]\033[0m {msg}\n")
+    stream.flush()
+
+
+def python_install_hint() -> str:
+    if have("pkg"):
+        return "Termux:         pkg install python"
+    if have("apt"):
+        return "Debian/Ubuntu:  sudo apt install python3 python3-venv python3-pip"
+    if have("pacman"):
+        return "Arch:           sudo pacman -S python python-pip"
+    if have("dnf"):
+        return "Fedora:         sudo dnf install python3 python3-pip"
+    if have("brew"):
+        return "macOS:          brew install python"
+    return "Download Python from https://www.python.org/downloads/"
+
+
+# ============================================================================
+# Configuration
+# ============================================================================
+DEFAULT_CFG = {
+    "api": DEFAULT_API,
+    "player": None,                      # "mpv" | "vlc" | "mpvex" (None = auto)
+    "target": {"kind": "local"},         # local | cast | ssh | adb
+    "ssh": {"host": "", "port": 43434, "user": "", "playlist_path": "/sdcard/Download/remote_playlist.m3u"},
+    "adb": {"host": "", "port": 5555, "playlist_path": "/sdcard/Download/ftpplay_playlist.m3u"},
 }
 
-# Update state with the most recent playback
-# Arguments: Title, Link, Image, ID, CatID, CatName
-save_state() {
-    local title="$1" link="$2" img="$3" pid="$4" cid="$5" cname="$6"
-    init_state
-    local tmp=$(mktemp)
-    
-    # Save as 'last_played' field using jq
-    jq --arg t "$title" --arg l "$link" --arg i "$img" --arg p "$pid" --arg cid "$cid" --arg cn "$cname" \
-       '.last_played = {"title": $t, "link": $l, "image": $i, "id": $p, "cat_id": $cid, "cat_name": $cn}' "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
-    
-    # Update History Array:
-    # 1. Prepend the new item to the top of the history list.
-    # 2. Filter out any existing duplicates of this ID (to avoid repeats).
-    # 3. Slice the array to keep only the last 50 items (limit growth).
-    jq --arg t "$title" --arg l "$link" --arg i "$img" --arg p "$pid" --arg cid "${cid:-}" --arg cn "${cname:-}" \
-       '.history = ([{"title": $t, "link": $l, "image": $i, "id": $p, "cat_id": $cid, "cat_name": $cn}] + (.history | map(select((.id|tostring) != ($p|tostring))))) | .history = .history[0:50]' "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
-}
 
-# --- Service Resolution ---
+def _merge(base: dict, over: dict) -> dict:
+    out = dict(base)
+    for k, v in over.items():
+        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
 
-# Resolves a post-id or partial link into a direct video stream URL.
-# Queries the /api/posts/{id} endpoint and returns the 'content' field.
-# 'content' can be a direct URL string OR a JSON array (for series).
-resolve_circleftp() {
-    local path="$1"
-    local id=$(echo "$path" | grep -oP '\d+')
-    local api_url="http://new.circleftp.net:5000/api/posts/$id"
-    curl -s "$api_url" | jq -r '.content'
-}
 
-# --- Global Search Engine ---
+def load_config() -> dict:
+    cfg = _merge(DEFAULT_CFG, read_json(CONFIG_FILE, {}))
+    legacy = CONFIG_DIR / "remote.conf"          # old ftpplay-remote settings
+    if not CONFIG_FILE.exists() and legacy.exists():
+        vals = {}
+        for line in legacy.read_text(errors="ignore").splitlines():
+            m = re.match(r'\s*(?:export\s+)?(\w+)=["\']?([^"\']*)["\']?', line)
+            if m:
+                vals[m.group(1)] = m.group(2)
+        ssh = cfg["ssh"]
+        ssh["host"] = vals.get("TV_IP", ssh["host"])
+        ssh["port"] = int(vals.get("TV_SSH_PORT", ssh["port"]) or 43434)
+        ssh["user"] = vals.get("TV_USER", ssh["user"])
+        ssh["playlist_path"] = vals.get("REMOTE_PLAYLIST_PATH", ssh["playlist_path"])
+        adb = cfg["adb"]
+        adb["host"] = vals.get("TV_IP", adb["host"])
+        adb["port"] = int(vals.get("TV_ADB_PORT", adb["port"]) or 5555)
+    if os.environ.get("FTPPLAY_API"):
+        cfg["api"] = os.environ["FTPPLAY_API"]
+    return cfg
 
-# Interfaces with the API search endpoint and extracts data for fzf directly.
-search_circleftp() {
-    local query=$(echo "$1" | jq -sRr @uri) # Handle spaces/special chars in HTTP query
-    local url="http://new.circleftp.net:5000/api/posts?searchTerm=$query&order=desc"
-    local json=$(curl -s "$url")
-    
-    # Parse and output TSV format for fzf
-    echo "$json" | jq -r --arg query "$query" '.posts[] | 
-        "\(.title | gsub("[\t\n\r]"; " "))\t/content/\(.id)\thttp://new.circleftp.net:5000/uploads/\(.imageSm)\t\(.id)\t\(.metaData // .metadata // .description // .contentDescription // .summary // "No description." | tostring | gsub("[\t\n\r]"; " "))"'
-}
 
-# The main Search UI loop
-perform_global_search() {
-    echo -e "\n"
-    read -p "  🔍 Enter Search Term: " query
-    if [ -z "$query" ]; then return; fi
-    
-    echo "Searching for '$query'..."
-    local results=$(search_circleftp "$query")
-    
-    if [ -z "$results" ]; then
-        echo "No results found."
-        sleep 1
+def save_config(cfg: dict) -> None:
+    out = {k: v for k, v in cfg.items()}
+    write_json(CONFIG_FILE, out)
+
+
+@dataclass
+class Target:
+    kind: str = "local"                  # local | cast | ssh
+    name: str = ""
+    host: str = ""
+    port: int = CAST_PORT
+    uuid: str = ""
+
+    def label(self) -> str:
+        if self.kind == "cast":
+            return f"Chromecast: {self.name or self.host}"
+        if self.kind == "ssh":
+            return f"TV via SSH: {self.name or self.host}"
+        if self.kind == "adb":
+            return f"TV via ADB: {self.name or self.host or 'IP not set'}"
+        return "This device"
+
+    def to_cfg(self) -> dict:
+        return {"kind": self.kind, "name": self.name, "host": self.host, "port": self.port, "uuid": self.uuid}
+
+    @staticmethod
+    def from_cfg(d: dict, cfg: dict | None = None) -> "Target":
+        kind = (d or {}).get("kind", "local")
+        t = Target(kind=kind, name=d.get("name", ""), host=d.get("host", ""), port=int(d.get("port") or CAST_PORT), uuid=d.get("uuid", ""))
+        if kind == "ssh" and cfg:
+            t.host = t.host or cfg["ssh"].get("host", "")
+        if kind == "adb" and cfg:
+            t.host = t.host or adb_host(cfg)
+        return t
+
+
+# ============================================================================
+# CircleFTP API
+# ============================================================================
+class ApiError(Exception):
+    pass
+
+
+@dataclass
+class Post:
+    id: int
+    title: str
+    image: str = ""
+    desc: str = ""
+    name: str = ""       # clean title from the server ("Pay It Forward")
+    year: str = ""
+    quality: str = ""
+    kind: str = ""       # singleVideo / series ...
+
+
+@dataclass
+class Episode:
+    title: str
+    url: str
+    season: str = ""
+
+
+@dataclass
+class Media:
+    post: Post
+    episodes: list = field(default_factory=list)
+
+    @property
+    def is_series(self) -> bool:
+        return len(self.episodes) > 1
+
+
+def clean_text(s) -> str:
+    return re.sub(r"[\t\r\n]+", " ", str(s or "")).strip()
+
+
+class Api:
+    def __init__(self, base: str):
+        self.base = base.rstrip("/")
+
+    def _get(self, path: str, timeout: float = 15, retries: int = 2):
+        url = path if path.startswith("http") else self.base + path
+        last = None
+        for attempt in range(retries + 1):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": UA})
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    return json.loads(r.read().decode("utf-8", "replace"))
+            except (urllib.error.URLError, TimeoutError, socket.timeout, ValueError, ConnectionError) as e:
+                last = e
+                time.sleep(0.4 * (attempt + 1))
+        raise ApiError(f"Cannot reach {self.base} ({getattr(last, 'reason', last)})")
+
+    def _post(self, d: dict) -> Post | None:
+        try:
+            pid = int(d["id"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        img = d.get("imageSm")
+        desc = ""
+        for k in ("metaData", "metadata", "description", "contentDescription", "summary"):
+            if d.get(k):
+                desc = clean_text(d[k])
+                break
+        return Post(pid, clean_text(d.get("title")) or f"#{pid}", f"{self.base}/uploads/{img}" if img else "", desc,
+                    clean_text(d.get("name")), clean_text(d.get("year")), clean_text(d.get("quality")), clean_text(d.get("type")))
+
+    def categories(self) -> list:
+        data = self._get("/api/categories", timeout=10)
+        return data if isinstance(data, list) else []
+
+    def posts_page(self, cat, page: int, limit: int = 50) -> list:
+        d = self._get(f"/api/posts?category={cat}&page={page}&limit={limit}&sortBy=createdAt&order=desc")
+        return [p for p in (self._post(x) for x in self._rows(d)) if p]
+
+    def iter_posts(self, cat, limit: int = 50, max_pages: int = 1000):
+        for page in range(1, max_pages + 1):
+            batch = self.posts_page(cat, page, limit)
+            if not batch:
+                return
+            yield batch
+            if len(batch) < limit:
+                return
+
+    @staticmethod
+    def _rows(d) -> list:
+        """The list of post dicts from a server reply, whatever shape it has."""
+        rows = d.get("posts") if isinstance(d, dict) else d if isinstance(d, list) else None
+        return [x for x in (rows or []) if isinstance(x, dict)]
+
+    def all_page(self, page: int, limit: int) -> list:
+        d = self._get(f"/api/posts?page={page}&limit={limit}&sortBy=createdAt&order=desc", timeout=25)
+        return [p for p in (self._post(x) for x in self._rows(d)) if p]
+
+    def search(self, q: str) -> list:
+        d = self._get("/api/posts?searchTerm=" + urllib.parse.quote(q) + "&order=desc", timeout=8, retries=1)
+        return [p for p in (self._post(x) for x in self._rows(d)) if p]
+
+    def resolve(self, post: Post) -> Media:
+        d = self._get(f"/api/posts/{post.id}")
+        content = d.get("content")
+        if isinstance(content, str) and content.strip()[:1] in "[{":
+            try:
+                content = json.loads(content)
+            except ValueError:
+                pass
+        eps: list = []
+        if isinstance(content, str):
+            if content.strip():
+                eps.append(Episode(post.title, content.strip()))
+        else:
+            seasons = content if isinstance(content, list) else [content] if isinstance(content, dict) else []
+            for si, season in enumerate(seasons):
+                if isinstance(season, str):
+                    eps.append(Episode(post.title, season))
+                    continue
+                if not isinstance(season, dict):
+                    continue
+                sname = clean_text(season.get("title") or season.get("name")) or f"Season {si + 1}"
+                items = season.get("episodes")
+                if items is None and (season.get("link") or season.get("url")):
+                    items = [season]
+                for ei, e in enumerate(items or []):
+                    link = (e.get("link") or e.get("url") or "").strip()
+                    if link:
+                        eps.append(Episode(clean_text(e.get("title")) or f"Episode {ei + 1}", link, sname))
+        if not eps:
+            raise ApiError("No playable link found for this title.")
+        return Media(post, eps)
+
+    def resolve_link(self, link: str) -> Media:
+        m = re.search(r"(\d+)\s*$", link.split("?")[0])
+        if not m:
+            raise ApiError("Not a CircleFTP content link.")
+        return self.resolve(Post(int(m.group(1)), "Direct API Play"))
+
+
+class CategoryCache:
+    def __init__(self):
+        self.dir = CACHE_DIR / "categories"
+
+    def _path(self, cat) -> Path:
+        return self.dir / f"{cat}.json"
+
+    def read(self, cat):
+        d = read_json(self._path(cat), None)
+        if not isinstance(d, dict) or "posts" not in d:
+            return None
+        return float(d.get("t", 0)), [Post(**p) for p in d["posts"] if isinstance(p, dict)]
+
+    def write(self, cat, posts: list) -> None:
+        write_json(self._path(cat), {"t": time.time(), "posts": [p.__dict__ for p in posts]})
+
+
+# ---- details + poster (preview pane) ---------------------------------------
+def _fetch_json(url: str, timeout: float):
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def fuzzy(query: str, text: str):
+    """fzf-style match: every space-separated token must match as a subsequence of `text`.
+    Returns (score, matched_indices) or None. Higher score = better (consecutive runs, word starts)."""
+    toks = query.lower().split()
+    if not toks:
+        return 0, []
+    low = text.lower()
+    total, idxs = 0, set()
+    for tok in toks:
+        best = None
+        start, tries = low.find(tok[0]), 0
+        while start != -1 and tries < 25:
+            pos, i, ok = [start], start, True
+            for ch in tok[1:]:
+                j = low.find(ch, i + 1)
+                if j == -1:
+                    ok = False
+                    break
+                pos.append(j)
+                i = j
+            if not ok:
+                break                                    # a later start can't succeed either
+            sc, prev = 0, -2
+            for p in pos:
+                sc += 16
+                if p == prev + 1:
+                    sc += 10
+                if p == 0 or not low[p - 1].isalnum():
+                    sc += 12
+                prev = p
+            sc -= (pos[-1] - pos[0] - len(tok) + 1) + pos[0] // 6
+            if best is None or sc > best[0]:
+                best = (sc, pos)
+            start, tries = low.find(tok[0], start + 1), tries + 1
+        if best is None:
+            return None
+        total += best[0]
+        idxs.update(best[1])
+    return total - len(text) // 12, sorted(idxs)
+
+
+def hl_text(name: str, idx=(), ellipsis: bool = False):
+    from rich.text import Text
+    t = Text(name, no_wrap=True, overflow="ellipsis" if ellipsis else "fold")
+    for i in idx:
+        if 0 <= i < len(name):
+            t.stylize("bold yellow", i, i + 1)
+    return t
+
+
+def display_name(p: Post) -> str:
+    """Clean title: the server's `name` field, else the release name with year/quality junk stripped."""
+    if p.name:
+        return p.name
+    t = re.sub(r"[\(\[].*", "", p.title)
+    t = re.sub(r"\b(19|20)\d{2}\b.*", "", t)
+    t = re.sub(r"(?i)(2160p|1080p|720p|480p|web-?dl|webrip|bluray|hdrip).*", "", t)
+    return re.sub(r"\s{2,}", " ", t).strip(" -._") or p.title
+
+
+def guess_year(p: Post) -> str:
+    if p.year and re.fullmatch(r"(19|20)\d{2}", p.year):
+        return p.year
+    m = re.search(r"\b(?:19|20)\d{2}\b", p.title)
+    return m.group(0) if m else ""
+
+
+def rank_posts(posts, q: str, local_filter: bool):
+    """[(post, highlight_indices)], best match first.
+    local_filter=True drops non-matches (typing inside a category / the recent list);
+    False keeps every post (server search results, in server order after the matches)
+    but floats the best matches to the top: exact > starts-with > contains > fuzzy."""
+    q = q.strip()
+    if not q:
+        return [(p, []) for p in posts]
+    ql = q.lower()
+    rows = []
+    for i, p in enumerate(posts):
+        name = display_name(p)
+        m = fuzzy(q, name + "  " + p.title)
+        if m is None:
+            if not local_filter:
+                rows.append((1, 0, i, p, []))
+            continue
+        score, idx = m
+        nl = name.lower()
+        pos = nl.find(ql)
+        if pos >= 0:
+            bonus = 300 if nl == ql else 200 if pos == 0 else 100
+            idx = list(range(pos, pos + len(ql)))
+        else:
+            bonus = 0
+            idx = [x for x in idx if x < len(name)]
+        rows.append((0, -(score + bonus), i, p, idx))
+    rows.sort(key=lambda r: (r[0], r[1], r[2]))
+    return [(r[3], r[4]) for r in rows]
+
+
+_WORD_RE = re.compile(r"[\W_]+", re.UNICODE)
+
+
+def norm_text(s: str) -> str:
+    return _WORD_RE.sub(" ", (s or "").lower()).strip()
+
+
+def char_mask(s: str) -> int:
+    m = 0
+    for ch in set(s):
+        if ch == " ":
+            continue
+        b = ord(ch) - 97 if "a" <= ch <= "z" else 26 + ord(ch) - 48 if "0" <= ch <= "9" else 36 + ord(ch) % 27
+        m |= 1 << b
+    return m
+
+
+def hl_indices(q: str, name: str) -> list:
+    """Character positions in `name` to highlight for query `q` (substring first, else fuzzy)."""
+    nl, idx = name.lower(), set()
+    for tok in q.lower().split():
+        j = nl.find(tok)
+        if j >= 0:
+            idx.update(range(j, j + len(tok)))
+            continue
+        m = fuzzy(tok, name)
+        if m:
+            idx.update(x for x in m[1] if x < len(name))
+    return sorted(idx)
+
+
+def _tok_score(tok: str, nn: str, hay: str) -> int:
+    i = nn.find(tok)
+    if i < 0:
+        return 10                                  # only in the release-name junk (year, quality...)
+    if i == 0 or nn[i - 1] == " ":                 # starts a word
+        s = 100
+        end = i + len(tok)
+        if end == len(nn) or nn[end] == " ":
+            s += 30                                # a whole word
+        if i == 0:
+            s += 20                                # first word of the title
+    else:
+        s = 40                                     # buried inside a word
+    return s - min(i, 60) // 6
+
+
+class LibraryIndex:
+    """Every title in the library, cached on disk and searched locally.
+
+    Why: the server's own search only matches whole words ("drish" finds nothing, "Drishyam" does).
+    A local index gives instant search-as-you-type over the *whole* library with prefix, fuzzy and
+    typo-tolerant matching, works offline, and is refreshed incrementally (newest titles first)."""
+
+    FORMAT = 1
+    MAX_AGE = 14 * 86400                           # do a full rebuild this often (catches deletions)
+
+    def __init__(self, api: Api):
+        self.api = api
+        self.path = CACHE_DIR / "library.json"
+        self.entries: list = []                    # (post, normalized name, haystack, char mask), newest first
+        self.complete = False
+        self.saved_at = 0.0
+        self.building = False
+        self.limit = 200
+        self.last_total = 0
+        self._vocab = None
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+    @staticmethod
+    def _entry(p: Post):
+        name = display_name(p)
+        nn = norm_text(name)
+        hay = (nn + " " + norm_text(p.title)).strip()
+        return (p, nn, hay, char_mask(hay))
+
+    def _set(self, posts: list) -> None:
+        seen, uniq = set(), []
+        for p in posts:
+            if p.id not in seen:
+                seen.add(p.id)
+                uniq.append(p)
+        self.entries = [self._entry(p) for p in uniq]
+        self._vocab = None
+
+    def needs_full(self) -> bool:
+        return not self.entries or not self.complete or time.time() - self.saved_at > self.MAX_AGE
+
+    def load(self) -> bool:
+        d = read_json(self.path, None)
+        if not isinstance(d, dict) or d.get("v") != self.FORMAT:
+            return False
+        base = f"{self.api.base}/uploads/"
+        posts = []
+        for r in d.get("rows") or []:
+            try:
+                pid, title, name, year, quality, kind, img = r
+                posts.append(Post(int(pid), title, base + img if img else "", "", name, year, quality, kind))
+            except (ValueError, TypeError):
+                continue
+        self._set(posts)
+        self.complete = bool(d.get("complete"))
+        self.saved_at = float(d.get("t") or 0)
+        return bool(posts)
+
+    def save(self) -> None:
+        base = f"{self.api.base}/uploads/"
+        rows = [[p.id, p.title, p.name, p.year, p.quality, p.kind,
+                 p.image[len(base):] if p.image.startswith(base) else ""] for p, _, _, _ in self.entries]
+        try:
+            write_json(self.path, {"v": self.FORMAT, "t": time.time(), "complete": self.complete, "rows": rows})
+            self.saved_at = time.time()
+        except OSError:
+            pass
+
+    # ---- building / refreshing ----
+    def _crawl(self, fetch, known: set, progress, cancel, prepend: bool):
+        """Walk the listing (newest first) in parallel waves. Stops at the end of the list, when the server
+        starts repeating itself, or (incremental mode) as soon as a page holds nothing new.
+        Returns (new_posts, reached_the_natural_end)."""
+        got, seen, W = [], set(), 6
+        first = None
+        for lim in (200, 100, 50):                 # find a page size this server accepts
+            try:
+                first = fetch(1, lim)
+                self.limit = lim
+                break
+            except ApiError:
+                continue
+        if first is None:
+            return got, False
+
+        def get(pg):
+            for attempt in range(3):
+                try:
+                    return first if pg == 1 else fetch(pg, self.limit)
+                except ApiError:
+                    time.sleep(0.5 * (attempt + 1))
+            return None
+
+        page, ok = 1, True
+        with ThreadPoolExecutor(max_workers=W) as ex:
+            while page <= 6000:
+                if cancel and cancel():
+                    return got, False
+                futs = [ex.submit(get, pg) for pg in range(page, page + W)]
+                stop = False
+                for f in futs:
+                    batch = f.result()
+                    if batch is None:
+                        ok, stop = False, True
+                        break
+                    fresh = [p for p in batch if p.id not in seen]
+                    if not batch or not fresh:
+                        stop = True                # end of list, or the server is repeating itself
+                        break
+                    seen.update(p.id for p in fresh)
+                    new = [p for p in fresh if p.id not in known]
+                    if known and not new:
+                        stop = True                # caught up with what we already have
+                        break
+                    got.extend(new)
+                    entries = [self._entry(p) for p in new]
+                    self.entries = entries + self.entries if prepend else self.entries + entries
+                    if progress:
+                        progress(len(self.entries))
+                if stop:
+                    break
+                page += W
+        return got, ok
+
+    def refresh(self, full: bool = False, progress=None, cancel=None) -> int:
+        """Bring the index up to date. Returns how many titles were added."""
+        self.building = True
+        before = [e[0] for e in self.entries]
+        full = full or not before
+        try:
+            known = set() if full else {p.id for p in before}
+            if full:
+                self.entries = []                  # live-append while building so search works at once
+            got, ok = self._crawl(lambda pg, lim: self.api.all_page(pg, lim), known, progress, cancel, prepend=not full)
+            if len(got) + len(known) < 200:        # the global listing looks incomplete: walk every category too
+                try:
+                    cats = self.api.categories()
+                except ApiError:
+                    cats = []
+                for c in cats:
+                    cid = c.get("id")
+                    have = known | {p.id for p in got}
+                    more, ok2 = self._crawl(lambda pg, lim, cid=cid: self.api.posts_page(cid, pg, lim), have, progress, cancel,
+                                            prepend=not full)
+                    got += more
+                    ok = ok and ok2
+            ids = {p.id for p in got}
+            if full and ok:
+                posts = got                        # a clean full crawl replaces everything (drops deleted titles)
+            else:
+                posts = got + [p for p in before if p.id not in ids]
+            self._set(posts)
+            if full:
+                self.complete = ok
+            if got or full:
+                self.save()
+            return len(got) if not full else max(0, len(posts) - len(before))
+        finally:
+            self.building = False
+
+    # ---- searching ----
+    def _vocabulary(self):
+        if self._vocab is None:
+            buckets: dict = {}
+            for w in {w for _, nn, _, _ in self.entries for w in nn.split() if len(w) >= 3}:
+                buckets.setdefault(w[0], []).append(w)
+            self._vocab = (buckets, " ".join(w for b in buckets.values() for w in b))
+        return self._vocab
+
+    def search(self, q: str, limit: int = 300, cancel=None):
+        """[(post, highlight_indices)], best first. None if cancelled."""
+        ents = self.entries
+        qn = norm_text(q)
+        toks = qn.split()
+        self.last_total = 0
+        if not toks or not ents:
+            return []
+
+        def run(groups):
+            out = []
+            for n, (p, nn, hay, _mask) in enumerate(ents):
+                if cancel and not n & 4095 and cancel():
+                    return None
+                sc = 0
+                for alts in groups:
+                    best = -1
+                    for a in alts:
+                        if a in hay:
+                            best = max(best, _tok_score(a, nn, hay))
+                    if best < 0:
+                        sc = -1
+                        break
+                    sc += best
+                if sc >= 0:
+                    if nn == qn:
+                        sc += 400
+                    elif nn.startswith(qn):
+                        sc += 150
+                    out.append((0, -(sc - len(nn) // 8), n, p))
+            return out
+
+        rows = run([[t] for t in toks])
+        if rows is None:
+            return None
+        have = {r[3].id for r in rows}
+        if len(rows) < 15 and len(qn.replace(" ", "")) >= 3:       # fzf-style subsequence matches
+            qm = char_mask(qn)
+            tried = 0
+            for n, (p, nn, hay, mask) in enumerate(ents):
+                if cancel and not n & 4095 and cancel():
+                    return None
+                if p.id in have or qm & ~mask:
+                    continue
+                sc = 0
+                for t in toks:                         # each word must match tightly, not scattered over the title
+                    if t in nn:
+                        sc += 60
+                        continue
+                    m = fuzzy(t, nn)
+                    if not m or m[1][-1] - m[1][0] + 1 > len(t) * 2 + 1:
+                        sc = -1
+                        break
+                    sc += m[0]
+                if sc >= 0:
+                    rows.append((1, -sc, n, p))
+                tried += 1
+                if tried > 6000:
+                    break
+        if not rows:                                                # typos: "drishyum" -> "drishyam"
+            buckets, blob = self._vocabulary()
+            groups = []
+            for t in toks:
+                if t in blob:
+                    groups.append([t])
+                    continue
+                pool = buckets.get(t[0], [])
+                close = difflib.get_close_matches(t, pool, n=4, cutoff=0.74) if len(t) >= 4 else []
+                if not close:
+                    groups = None
+                    break
+                groups.append(close)
+            if groups:
+                rows = run(groups)
+                if rows is None:
+                    return None
+                rows = [(2, r[1], r[2], r[3]) for r in rows]
+        rows.sort(key=lambda r: (r[0], r[1], r[2]))
+        self.last_total = len(rows)
+        return [(r[3], hl_indices(q, display_name(r[3]))) for r in rows[:limit]]
+
+
+def is_series(p: Post) -> bool:
+    return bool((p.kind and p.kind != "singleVideo") or re.search(r"(?i)tv series|web series|\bseason\b|\bS\d{2}\b", p.title))
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", s.lower())
+
+
+def _strip_html(s: str) -> str:
+    return re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", " ", s or ""))).strip()
+
+
+def _shorten(text: str, limit: int = 800) -> str:
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+    return (cut[:end + 1] if end > limit * 0.5 else cut.rstrip() + "…")
+
+
+def _wiki_ok(d: dict, series: bool, year: str) -> bool:
+    if not d or d.get("type") != "standard" or len(d.get("extract") or "") < 60:
+        return False
+    blob = ((d.get("description") or "") + " " + (d.get("extract") or "")[:300]).lower()
+    if series:
+        return any(w in blob for w in ("television", "tv series", "web series", "miniseries", "anime", "sitcom"))
+    if "film" not in blob:
+        return False
+    return not year or year in blob or str(int(year) - 1) in blob or str(int(year) + 1) in blob
+
+
+def _wiki_lookup(name: str, year: str, series: bool):
+    q = urllib.parse.quote
+    cands = ([f"{name} (TV series)", f"{name} ({year} TV series)", name] if series
+             else [f"{name} ({year} film)" if year else "", f"{name} (film)", name])
+    for c in [c for c in cands if c]:
+        d = _fetch_json("https://en.wikipedia.org/api/rest_v1/page/summary/" + q(c.replace(" ", "_")), 4)
+        if d and _wiki_ok(d, series, year):
+            return d
+    srch = _fetch_json("https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=3&srsearch="
+                       + q(f"{name} {year} {'television series' if series else 'film'}".strip()), 4)
+    for hit in ((srch or {}).get("query", {}).get("search") or [])[:3]:
+        d = _fetch_json("https://en.wikipedia.org/api/rest_v1/page/summary/" + q(hit["title"].replace(" ", "_")), 4)
+        if d and _wiki_ok(d, series, year):
+            return d
+    return None
+
+
+def details(p: Post, hint: str = "") -> dict:
+    """{"text","source","meta","image"} for the preview pane. Cached on disk per post; {} when nothing is found."""
+    cdir = CACHE_DIR / "details"
+    cache = cdir / f"{p.id}.json"
+    if p.id:
+        c = read_json(cache, None)
+        if isinstance(c, dict) and c.get("text"):
+            return c
+    name, year, series = display_name(p), guess_year(p), is_series(p)
+    q = urllib.parse.quote
+    out: dict = {}
+    if re.search(r"(?i)anime", p.title + " " + hint):                       # anime -> Jikan (MyAnimeList)
+        d = _fetch_json(f"https://api.jikan.moe/v4/anime?q={q(name)}&limit=1", 5)
+        try:
+            a = d["data"][0]
+            if a.get("synopsis") and _norm(name)[:6] in _norm(a.get("title", "") + a.get("title_english", "")):
+                meta = [str(x) for x in (a.get("year"), (a.get("score") and f"★ {a['score']}"), a.get("type")) if x]
+                meta += [g["name"] for g in (a.get("genres") or [])[:3]]
+                out = {"text": a["synopsis"], "source": "MyAnimeList", "meta": "  ·  ".join(meta),
+                       "image": ((a.get("images") or {}).get("jpg") or {}).get("large_image_url", "")}
+        except (KeyError, IndexError, TypeError):
+            pass
+    if not out and series:                                                  # TV -> TVmaze
+        d = _fetch_json(f"https://api.tvmaze.com/singlesearch/shows?q={q(name)}", 5)
+        if d and d.get("summary") and (_norm(name) in _norm(d.get("name", "")) or _norm(d.get("name", "")) in _norm(name)):
+            meta = [str(x) for x in ((d.get("premiered") or "")[:4], (d.get("rating") or {}).get("average") and
+                                     f"★ {d['rating']['average']}", (d.get("network") or d.get("webChannel") or {}).get("name"),
+                                     d.get("status")) if x]
+            meta += (d.get("genres") or [])[:3]
+            out = {"text": _strip_html(d["summary"]), "source": "TVmaze", "meta": "  ·  ".join(meta),
+                   "image": (d.get("image") or {}).get("original", "")}
+    if not out:                                                             # movies (and fallback) -> Wikipedia
+        d = _wiki_lookup(name, year, series)
+        if d:
+            out = {"text": d["extract"], "source": "Wikipedia", "meta": "",
+                   "image": (d.get("originalimage") or d.get("thumbnail") or {}).get("source", "")}
+    if out.get("text"):
+        out["text"] = _shorten(out["text"])
+        if p.id:
+            try:
+                cdir.mkdir(parents=True, exist_ok=True)
+                write_json(cache, out)
+            except OSError:
+                pass
+        return out
+    return {}
+
+
+def poster_file(url: str):
+    """Download (once) and return the local path of a poster image, or None."""
+    if not url or not url.startswith("http"):
+        return None
+    d = CACHE_DIR / "posters"
+    path = d / (hashlib.sha1(url.encode()).hexdigest()[:20] + ".img")
+    try:
+        if path.exists() and path.stat().st_size > 0:
+            return path
+        d.mkdir(parents=True, exist_ok=True)
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = r.read(6_000_000)
+        if len(data) < 200:
+            return None
+        tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+        return path
+    except Exception:
+        return None
+
+
+# ============================================================================
+# Watch history  (per show, per episode)
+# ============================================================================
+class State:
+    def __init__(self, path: Path = STATE_FILE):
+        self.path = path
+        self.lock = threading.RLock()
+        self.d = self._load()
+        self._last_save = 0.0
+
+    def _load(self) -> dict:
+        d = read_json(self.path, {})
+        if not isinstance(d, dict):
+            d = {}
+        if d.get("version") == 2 and isinstance(d.get("shows"), dict):
+            return d
+        shows: dict = {}                       # migrate the old {last_played, history} format
+        now = time.time()
+        old = [e for e in (d.get("history") or []) if isinstance(e, dict)]
+        lp = d.get("last_played")
+        if isinstance(lp, dict):
+            old.append(lp)
+        for i, e in enumerate(reversed(old)):
+            pid = str(e.get("id", "")).strip()
+            if pid and pid != "0" and pid.isdigit():
+                shows[pid] = {"title": e.get("title", ""), "image": e.get("image", ""), "watched": [], "pos": {},
+                              "updated": now - i}
+        last = str(lp.get("id")) if isinstance(lp, dict) and str(lp.get("id", "")).isdigit() and str(lp.get("id")) in shows else ""
+        return {"version": 2, "last": last, "shows": shows}
+
+    def save(self) -> None:
+        with self.lock:
+            try:
+                write_json(self.path, self.d)
+            except OSError:
+                pass
+
+    def _show(self, post_id) -> dict:
+        return self.d["shows"].setdefault(str(post_id), {"title": "", "image": "", "watched": [], "pos": {}, "updated": 0})
+
+    def touch(self, post: Post) -> None:
+        with self.lock:
+            s = self._show(post.id)
+            s["title"], s["image"], s["updated"] = post.title, post.image, time.time()
+            s["name"], s["year"], s["quality"], s["kind"] = post.name, post.year, post.quality, post.kind
+            self.d["last"] = str(post.id)
+            self.save()
+
+    def watched(self, post_id) -> set:
+        with self.lock:
+            return set(self.d["shows"].get(str(post_id), {}).get("watched", []))
+
+    def mark(self, post_id, url: str, value: bool = True) -> bool:
+        with self.lock:
+            s = self._show(post_id)
+            w = s.setdefault("watched", [])
+            changed = False
+            if value and url not in w:
+                w.append(url)
+                changed = True
+            elif not value and url in w:
+                w.remove(url)
+                changed = True
+            if changed:
+                self.save()
+            return changed
+
+    def set_pos(self, post_id, url: str, pos: float, dur: float) -> None:
+        with self.lock:
+            s = self._show(post_id)
+            s.setdefault("pos", {})[url] = [int(pos), int(dur)]
+            self.save()
+
+    def resume_at(self, post_id, url: str) -> int:
+        with self.lock:
+            p = self.d["shows"].get(str(post_id), {}).get("pos", {}).get(url)
+        if p and p[1] and 30 < p[0] < p[1] * 0.9:
+            return int(p[0])
+        return 0
+
+    def next_index(self, post_id, episodes: list) -> int:
+        """Index after the furthest watched episode (0 if nothing watched or everything is)."""
+        w = self.watched(post_id)
+        furthest = -1
+        for i, e in enumerate(episodes):
+            if e.url in w:
+                furthest = i
+        return furthest + 1 if 0 <= furthest + 1 < len(episodes) else 0
+
+    def last_post(self) -> Post | None:
+        with self.lock:
+            pid = self.d.get("last")
+            s = self.d["shows"].get(pid or "")
+            if s and pid:
+                return Post(int(pid), s.get("title", ""), s.get("image", ""), "", s.get("name", ""), s.get("year", ""),
+                            s.get("quality", ""), s.get("kind", ""))
+        return None
+
+    def recent(self, limit: int = 50) -> list:
+        with self.lock:
+            items = sorted(self.d["shows"].items(), key=lambda kv: kv[1].get("updated", 0), reverse=True)
+            return [Post(int(k), v.get("title", "") or f"#{k}", v.get("image", ""), "", v.get("name", ""), v.get("year", ""),
+                         v.get("quality", ""), v.get("kind", "")) for k, v in items[:limit] if str(k).isdigit()]
+
+
+# ============================================================================
+# Chromecast log (in-memory ring buffer + file) — shown with `l` in the UI, or: ftpplay logs
+# ============================================================================
+LOG_FILE = CACHE_DIR / "cast.log"
+
+
+class CastLog:
+    def __init__(self, maxlen: int = 1000):
+        self.items: deque = deque(maxlen=maxlen)
+        self.count = 0
+        self.lock = threading.Lock()
+        self.file_ok = True
+
+    def add(self, level: str, msg: str, src: str = "ftpplay") -> None:
+        ts = time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}"
+        with self.lock:
+            self.items.append((self.count, ts, level, src, str(msg)))
+            self.count += 1
+            if self.file_ok:
+                try:
+                    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    if LOG_FILE.exists() and LOG_FILE.stat().st_size > 1_000_000:
+                        LOG_FILE.replace(LOG_FILE.with_suffix(".log.1"))
+                    with open(LOG_FILE, "a", encoding="utf-8") as f:
+                        f.write(f"{time.strftime('%Y-%m-%d')} {ts} {level:<5} {src}: {msg}\n")
+                except OSError:
+                    self.file_ok = False
+
+    def since(self, n: int) -> list:
+        with self.lock:
+            return [e for e in self.items if e[0] >= n]
+
+    def clear(self) -> None:
+        with self.lock:
+            self.items.clear()
+
+
+CASTLOG = CastLog()
+
+
+def clog(msg, level: str = "INFO") -> None:
+    CASTLOG.add(level, msg)
+
+
+class _CastLogHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            CASTLOG.add(record.levelname if record.levelname != "WARNING" else "WARN", record.getMessage(),
+                        record.name.replace("pychromecast.", "pcc."))
+        except Exception:
+            pass
+
+
+_hooked = False
+
+
+def hook_cast_logging() -> None:
+    """Route pychromecast's own logging into CASTLOG (and keep it from printing over the UI)."""
+    global _hooked
+    if _hooked:
         return
-    fi
-    
-    # Loop to allow playing multiple items from the same search result list
-    while true; do
-        # Recalculate self path in case of weird environment shifts
-        local S_PATH=$(realpath "$0")
-        
-        # Display search results in fzf with preview handler
-        local selected=$(echo "$results" | fzf --delimiter $'\t' --with-nth 1 --header "Search Results: $query" \
-            --preview "$S_PATH --preview-handler 'CircleFTP' {1} {2} {3} {4} {5} \$FZF_PREVIEW_COLUMNS \$FZF_PREVIEW_LINES" \
-            --preview-window=right:60%:wrap --layout=reverse --cycle)
-            
-        if [ -z "$selected" ]; then break; fi
-        
-        # Parse fzf selection (Tab separated)
-        local sel_title=$(echo "$selected" | cut -f1)
-        local sel_link=$(echo "$selected" | cut -f2)
-        local sel_img=$(echo "$selected" | cut -f3)
-        local sel_pid=$(echo "$selected" | cut -f4)
-        
-        # Play the selection
-        play_selection "CircleFTP" "$sel_title" "$sel_link" "$sel_img" "$sel_pid" "0" "Search"
-    done
-}
+    _hooked = True
+    lg = logging.getLogger("pychromecast")
+    lg.addHandler(_CastLogHandler())
+    lg.setLevel(logging.DEBUG if os.environ.get("FTPPLAY_DEBUG") else logging.INFO)
+    lg.propagate = False
 
-# --- Library Browsing System ---
 
-# The entry point for exploring the CircleFTP archive hierarchically.
-browse_categories() {
-    local initial_query="$1"
-    echo "Fetching Categories..."
-    local url="http://new.circleftp.net:5000/api/categories"
-    local json=$(curl -s --max-time 5 "$url")
-    
-    # Extract categories and sort them alphabetically
-    local main_cats_core=$(echo "$json" | jq -r '.[] | "\(.name)\t\(.id)\t\(.subCategory | length)"' | sort -f)
+def set_cast_verbose(on: bool) -> None:
+    hook_cast_logging()
+    logging.getLogger("pychromecast").setLevel(logging.DEBUG if on else logging.INFO)
+    clog("Verbose cast logging " + ("ON (raw receiver messages, e.g. LOAD_FAILED details)" if on else "off"))
 
-    # Inject the "Continue Watching" quick-link if history exists
-    local continue_item=""
-    if [ -f "$STATE_FILE" ]; then
-        local lp_title=$(jq -r '.last_played.title // empty' "$STATE_FILE")
-        if [ -n "$lp_title" ]; then
-             continue_item="[ ▶ Continue: $lp_title ]\tCONTINUE_PLAY\t0"
-        fi
-    fi
-    
-    # Define TUI tools (Global Search, History)
-    local tools="[ 🔍 Global Search ]\tSEARCH_MENU\t0\n[ 🕒 Recently Played ]\tHISTORY\t0"
-    
-    # Construct the final display list for the main menu
-    local main_cats="${main_cats_core}\n${tools}"
-    if [ -n "$continue_item" ]; then
-        main_cats="${continue_item}\n${main_cats}"
-    fi
-    
-    # Render Main Category Menu via fzf
-    local selected_main=$(echo -e "$main_cats" | fzf --delimiter $'\t' --with-nth 1 --header "Select Category" --prompt "Category > " --no-sort --cycle --layout=reverse)
-    if [ -z "$selected_main" ]; then return 1; fi
-    
-    local main_name=$(echo "$selected_main" | cut -f1)
-    local main_id=$(echo "$selected_main" | cut -f2)
-    local sub_count=$(echo "$selected_main" | cut -f3)
 
-    # Handler for Virtual Menu Items (Tools)
-    if [ "$main_id" = "CONTINUE_PLAY" ]; then
-        local lp_id=$(jq -r '.last_played.id // empty' "$STATE_FILE")
-        local lp_cid=$(jq -r '.last_played.cat_id // empty' "$STATE_FILE")
-        local lp_cname=$(jq -r '.last_played.cat_name // empty' "$STATE_FILE")
-        [ -n "$lp_id" ] && browse_posts "$lp_cid" "$lp_cname" ""
+def cast_verbose() -> bool:
+    return logging.getLogger("pychromecast").level == logging.DEBUG
+
+
+# ============================================================================
+# Playback back-ends
+# ============================================================================
+def mime_for(path: str) -> str:
+    p = path.split("?")[0].lower()
+    for ext, mt in ((".m3u8", "audio/x-mpegurl"), (".m3u", "audio/x-mpegurl"), (".mp4", "video/mp4"),
+                    (".mkv", "video/x-matroska"), (".avi", "video/x-msvideo")):
+        if p.endswith(ext):
+            return mt
+    return "video/*"
+
+
+def cast_ctype(url: str) -> str:
+    ext = url.split("?")[0].rsplit(".", 1)[-1].lower()
+    return {"mp4": "video/mp4", "m4v": "video/mp4", "mkv": "video/x-matroska", "webm": "video/webm",
+            "m3u8": "application/x-mpegURL", "mp3": "audio/mpeg"}.get(ext, "video/mp4")
+
+
+def shq(s: str) -> str:
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def build_intent(uri: str, mime: str, player: str) -> str:
+    if player == "vlc":
+        target = "-n org.videolan.vlc/org.videolan.vlc.gui.video.VideoPlayerActivity"
+    elif player == "mpvex":
+        target = "-p app.marlboroadvance.mpvex"
+    else:
+        raise RuntimeError(f"Unknown Android player: {player} (use vlc or mpvex)")
+    return f"am start --user 0 -a android.intent.action.VIEW -d {shq(uri)} -t {shq(mime)} {target}"
+
+
+def check_am(output: str) -> None:
+    if re.search(r"(?im)^(error|exception)|does not exist|unable to resolve", output or ""):
+        raise RuntimeError("Android could not start the player: " + (output or "").strip()[:200])
+
+
+def write_m3u(title: str, eps: list) -> Path:
+    PLAYLIST_DIR.mkdir(parents=True, exist_ok=True)
+    path = PLAYLIST_DIR / ((re.sub(r"[^\w]+", "_", title).strip("_") or "playlist") + ".m3u")
+    lines = ["#EXTM3U"]
+    for e in eps:
+        lines += [f"#EXTINF:-1,{e.title}", e.url]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def choose_player(cfg: dict, override: str | None = None) -> str:
+    if override:
+        return override
+    if cfg.get("player"):
+        return cfg["player"]
+    if is_termux():
+        return "vlc"
+    return "mpv" if have("mpv") else ("vlc" if have("vlc") else "mpv")
+
+
+def ssh_opts(cfg) -> list:
+    return ["-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-p", str(cfg["ssh"]["port"])]
+
+
+def play_ssh(cfg: dict, title: str, eps: list, player: str, dry_run: bool) -> str:
+    s = cfg["ssh"]
+    if not s.get("host") or not s.get("user"):
+        raise RuntimeError("SSH TV is not configured. Set ssh.host and ssh.user in " + str(CONFIG_FILE))
+    dest = f"{s['user']}@{s['host']}"
+    uri, mime = eps[0].url, mime_for(eps[0].url)
+    pl = None
+    if len(eps) > 1:
+        pl = write_m3u(title, eps)
+        uri, mime = "file://" + s["playlist_path"], "audio/x-mpegurl"
+    cmd = build_intent(uri, mime, player if player in ("vlc", "mpvex") else "vlc")
+    if dry_run:
+        return f"[dry-run] ssh {dest} {cmd}"
+    ok = subprocess.run(["ssh", *ssh_opts(cfg), dest, "true"], capture_output=True).returncode == 0
+    if not ok:
+        raise RuntimeError(f"Cannot reach the TV over SSH ({dest}:{s['port']}). Try Chromecast instead (press d).")
+    if pl:
+        r = subprocess.run(["scp", "-P", str(s["port"]), "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
+                            str(pl), f"{dest}:{s['playlist_path']}"], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError("Could not copy the playlist to the TV: " + r.stderr.strip()[:200])
+    r = subprocess.run(["ssh", *ssh_opts(cfg), dest, cmd], capture_output=True, text=True)
+    check_am(r.stdout + r.stderr)
+    return f"Sent {len(eps)} item(s) to the TV via SSH."
+
+
+def adb_host(cfg: dict, hint: str = "") -> str:
+    """TV address for ADB: explicit setting, else the SSH TV, else the saved Chromecast (same TV), else a hint."""
+    t = cfg.get("target") or {}
+    return (hint or cfg["adb"].get("host") or cfg["ssh"].get("host") or (t.get("host") if t.get("kind") == "cast" else "") or "")
+
+
+def adb_install_hint() -> str:
+    if have("pkg"):
+        return "Termux: pkg install android-tools"
+    if have("apt"):
+        return "Debian/Ubuntu: sudo apt install adb"
+    if have("pacman"):
+        return "Arch: sudo pacman -S android-tools"
+    if have("dnf"):
+        return "Fedora: sudo dnf install android-tools"
+    if have("brew"):
+        return "macOS: brew install android-platform-tools"
+    return "Install Android platform-tools: https://developer.android.com/tools/releases/platform-tools"
+
+
+def _adb(args: list, timeout: float = 10):
+    clog("adb " + " ".join(args), "DEBUG")
+    try:
+        r = subprocess.run(["adb", *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        clog("adb " + " ".join(args[:2]) + " timed out", "ERROR")
+        raise RuntimeError("adb timed out. Is the TV on and on the same network?")
+    out = ((r.stdout or "") + (r.stderr or "")).strip()
+    if out:
+        clog("adb → " + out[:300], "DEBUG")
+    return r.returncode, out
+
+
+def adb_connect(cfg: dict, host: str = "") -> str:
+    """adb connect to the TV; returns the device serial (host:port) or raises with a fix-it message."""
+    if not have("adb"):
+        raise RuntimeError("adb is not installed.  " + adb_install_hint())
+    host = host or adb_host(cfg)
+    if not host:
+        raise RuntimeError("No TV address for ADB. Use --device IP, or set adb.host in " + str(CONFIG_FILE))
+    port = int(cfg["adb"].get("port") or 5555)
+    serial = f"{host}:{port}"
+    _, out = _adb(["connect", serial], 12)
+    low = out.lower()
+    if "unauthorized" in low:
+        raise RuntimeError("The TV has not authorized this computer. Accept the “Allow USB/network debugging?” prompt on the TV "
+                           "(tick “Always allow”) and try again.")
+    if "connected to" not in low and "already connected" not in low:
+        raise RuntimeError(f"Could not connect to {serial} ({out[:120] or 'no answer'}).  On the TV enable Developer options → "
+                           f"USB/Network debugging (wireless debugging), and check the IP/port.")
+    _, st = _adb(["-s", serial, "get-state"], 8)
+    if st.strip() != "device":
+        if "unauthorized" in st.lower():
+            raise RuntimeError("The TV has not authorized this computer. Accept the debugging prompt on the TV and try again.")
+        raise RuntimeError(f"ADB device {serial} is not ready (state: {st.strip()[:60] or 'unknown'}).")
+    return serial
+
+
+def play_adb(cfg: dict, title: str, eps: list, player: str, dry_run: bool, host: str = "") -> str:
+    player = player if player in ("vlc", "mpvex") else "vlc"
+    plpath = cfg["adb"]["playlist_path"]
+    uri, mime = eps[0].url, mime_for(eps[0].url)
+    pl = None
+    if len(eps) > 1:
+        pl = write_m3u(title, eps)
+        uri, mime = "file://" + plpath, "audio/x-mpegurl"
+    cmd = build_intent(uri, mime, player)
+    if dry_run:
+        return f"[dry-run] adb connect {host or adb_host(cfg)}:{cfg['adb']['port']}" + (f"; adb push {pl} {plpath}" if pl else "") + f"; adb shell {cmd}"
+    serial = adb_connect(cfg, host)
+    if pl:
+        rc, out = _adb(["-s", serial, "push", str(pl), plpath], 30)
+        if rc != 0:
+            raise RuntimeError("Could not copy the playlist to the TV: " + out[:200])
+    rc, out = _adb(["-s", serial, "shell", cmd], 15)
+    clog(f"ADB start {player}: {out[:200] or 'ok'}")
+    check_am(out)
+    return f"Sent {len(eps)} item(s) to the TV via ADB ({player})."
+
+
+def play_local(cfg: dict, title: str, eps: list, player: str, dry_run: bool, detach: bool) -> str:
+    if is_termux() and player != "mpv":
+        uri, mime = eps[0].url, mime_for(eps[0].url)
+        if len(eps) > 1:
+            pub = next((Path(d) for d in ("/storage/emulated/0/Download", "/sdcard/Download", str(HOME / "storage/downloads"))
+                        if os.path.isdir(d) and os.access(d, os.W_OK)), None)
+            if not pub:
+                raise RuntimeError("No writable public storage. Run 'termux-setup-storage' first.")
+            (pub / "ftpplay_playlists").mkdir(exist_ok=True)
+            m3u = write_m3u(title, eps)
+            dst = pub / "ftpplay_playlists" / m3u.name
+            shutil.copyfile(m3u, dst)
+            uri, mime = f"file://{dst}", "audio/x-mpegurl"
+        cmd = build_intent(uri, mime, player)
+        if dry_run:
+            return "[dry-run] " + cmd
+        r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True)
+        check_am(r.stdout + r.stderr)
+        return "Opened in " + player
+    if not dry_run and not have(player):
+        raise RuntimeError(f"{player} is not installed. Install it, or pick another device (press d).")
+    arg = str(write_m3u(title, eps)) if len(eps) > 1 else eps[0].url
+    argv = [player, arg]
+    if player == "mpv" and detach:
+        argv = ["mpv", "--no-terminal", "--force-window=yes", f"--force-media-title={title}", arg]
+    if dry_run:
+        return "[dry-run] " + " ".join(argv)
+    if detach:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        return f"Playing {len(eps)} item(s) in {player}."
+    subprocess.run(argv)
+    return "Playback finished."
+
+
+# ---- Chromecast ------------------------------------------------------------
+def discover_cast(timeout: float = 6.0) -> list:
+    import pychromecast
+    ccs, browser = pychromecast.get_chromecasts(timeout=timeout)
+    out = []
+    try:
+        for cc in ccs:
+            ci = cc.cast_info
+            out.append({"name": getattr(ci, "friendly_name", None) or cc.name, "host": ci.host, "port": ci.port,
+                        "uuid": str(getattr(ci, "uuid", "") or ""), "model": getattr(ci, "model_name", "") or ""})
+    finally:
+        try:
+            browser.stop_discovery()
+        except Exception:
+            pass
+    return sorted(out, key=lambda d: d["name"].lower())
+
+
+class CastSession:
+    """Thin wrapper over pychromecast's Default Media Receiver (queue for playlists)."""
+
+    def __init__(self, target: Target):
+        import pychromecast
+        hook_cast_logging()
+        self.pc = pychromecast
+        self.target = target
+        self.cast = None
+
+    def connect(self) -> None:
+        if self.cast is not None:
+            return
+        import uuid as _uuid
+        try:
+            uid = _uuid.UUID(self.target.uuid) if self.target.uuid else None
+        except ValueError:
+            uid = None
+        info = (self.target.host, int(self.target.port or CAST_PORT), uid, None, self.target.name or self.target.host)
+        clog(f"Connecting to {self.target.name or self.target.host} ({self.target.host}:{self.target.port or CAST_PORT})")
+        cast = self.pc.get_chromecast_from_host(info)
+        cast.wait(timeout=15)
+        if cast.status is None:
+            clog(f"Connection to {self.target.host} timed out (no status after 15 s)", "ERROR")
+            raise RuntimeError(f"Could not connect to {self.target.name or self.target.host}. Is the TV on and on the same network?")
+        self.cast = cast
+        st = cast.status
+        clog(f"Connected: model={getattr(cast, 'model_name', '?')} app={getattr(st, 'display_name', None)} "
+             f"volume={getattr(st, 'volume_level', None)} pychromecast={getattr(self.pc, '__version__', '?')}")
+
+    def load(self, eps: list, resume_at: int = 0) -> None:
+        self.connect()
+        mc = self.cast.media_controller
+        clog(f"LOAD {len(eps)} item(s), resume={resume_at}s  first: {eps[0].title!r}  {eps[0].url}  type={cast_ctype(eps[0].url)}")
+        if len(eps) == 1:
+            e = eps[0]
+            mc.play_media(e.url, cast_ctype(e.url), title=e.title, current_time=resume_at or 0, autoplay=True)
+            mc.block_until_active(timeout=15)
+            return
+        mc.launch()
+        app_id = getattr(mc, "supporting_app_id", "CC1AD845")
+        for _ in range(40):                       # wait (max ~10 s) for the receiver app to start
+            if getattr(self.cast, "app_id", None) == app_id:
+                break
+            time.sleep(0.25)
+        time.sleep(1.0)
+        items = []
+        for i, e in enumerate(eps):
+            it = {"autoplay": True, "preloadTime": 20,
+                  "media": {"contentId": e.url, "contentType": cast_ctype(e.url), "streamType": "BUFFERED",
+                            "metadata": {"metadataType": 0, "title": e.title}}}
+            if i == 0 and resume_at:
+                it["startTime"] = resume_at
+            items.append(it)
+        clog(f"QUEUE_LOAD sent ({len(items)} items, receiver app={getattr(self.cast, 'app_id', None)})")
+        mc.send_message({"type": "QUEUE_LOAD", "startIndex": 0, "repeatMode": "REPEAT_OFF", "items": items},
+                        inc_session_id=False)
+
+    def status(self) -> dict:
+        if self.cast is None:
+            return {}
+        mc, cs = self.cast.media_controller, self.cast.status
+        st = mc.status
+        return {
+            "state": getattr(st, "player_state", "UNKNOWN"),
+            "pos": getattr(st, "adjusted_current_time", None) or getattr(st, "current_time", 0) or 0,
+            "dur": getattr(st, "duration", 0) or 0,
+            "url": getattr(st, "content_id", None),
+            "title": getattr(st, "title", None),
+            "volume": getattr(cs, "volume_level", None),
+            "muted": getattr(cs, "volume_muted", False),
+            "app": getattr(cs, "display_name", None),
+            "idle": getattr(st, "idle_reason", None),
+        }
+
+    # remote controls
+    def pause(self): self.cast.media_controller.pause()
+    def play(self): self.cast.media_controller.play()
+    def stop(self): self.cast.media_controller.stop()
+    def next(self): self.cast.media_controller.queue_next()
+    def prev(self): self.cast.media_controller.queue_prev()
+
+    def seek_by(self, delta: float):
+        st = self.status()
+        self.cast.media_controller.seek(max(0, float(st.get("pos") or 0) + delta))
+
+    def seek_to(self, pos: float):
+        self.cast.media_controller.seek(max(0.0, float(pos)))
+
+    def mute(self):
+        self.cast.set_volume_muted(not bool(self.cast.status.volume_muted))
+
+    def volume_by(self, delta: float):
+        cur = self.status().get("volume")
+        self.cast.set_volume(min(1.0, max(0.0, (cur if cur is not None else 0.5) + delta)))
+
+    def disconnect(self):
+        try:
+            if self.cast is not None:
+                self.cast.disconnect(timeout=3)
+        except Exception:
+            pass
+        self.cast = None
+
+
+def play_cast_cli(target: Target, eps: list, resume_at: int, dry_run: bool) -> str:
+    if dry_run:
+        return f"[dry-run] cast {len(eps)} item(s) to {target.name or target.host}"
+    s = CastSession(target)
+    s.load(eps, resume_at)
+    time.sleep(1.5)
+    s.disconnect()
+    return f"Casting {len(eps)} item(s) to {target.name or target.host}."
+
+
+# ============================================================================
+# Virtualenv bootstrap (UI + Chromecast libraries live in a private venv)
+# ============================================================================
+def in_venv() -> bool:
+    try:
+        return Path(sys.prefix).resolve() == VENV_DIR.resolve()
+    except OSError:
+        return False
+
+
+def venv_python() -> Path:
+    return VENV_DIR / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def importable(mod: str) -> bool:
+    import importlib.util
+    try:
+        return importlib.util.find_spec(mod) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def venv_has(mods=("textual", "pychromecast")) -> bool:
+    vp = venv_python()
+    if not vp.exists():
+        return False
+    r = subprocess.run([str(vp), "-c", "import " + ",".join(mods)], capture_output=True)
+    return r.returncode == 0
+
+
+def create_env() -> None:
+    import venv
+    say("First run: setting up the interface and Chromecast libraries (one time, ~30 s)...")
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        venv.EnvBuilder(with_pip=True, clear=not venv_python().exists()).create(VENV_DIR)
+    except Exception as e:
+        say(f"Could not create a virtual environment ({e}).", "err")
+        say("Install the venv package for your Python:  " + python_install_hint(), "err")
+        raise SystemExit(1)
+    r = subprocess.run([str(venv_python()), "-m", "pip", "install", "-q", "--disable-pip-version-check", *PIP_PACKAGES])
+    if r.returncode != 0:
+        say("Installing packages failed. Check your internet connection, then run: ftpplay doctor --fix", "err")
+        raise SystemExit(1)
+    say("Setup complete.", "ok")
+
+
+def bootstrap(need=("textual",)) -> None:
+    """Re-exec inside the private venv when required packages are missing from this interpreter."""
+    if os.environ.get("FTPPLAY_NO_VENV") or in_venv():
         return
-    elif [ "$main_id" = "HISTORY" ]; then
-        show_history; return
-    elif [ "$main_id" = "SEARCH_MENU" ]; then
-        perform_global_search; return
-    fi
-    
-    # Sub-Category drill down if the category has children (subCategory count > 0)
-    local final_id="$main_id"
-    local title_prefix="$main_name"
-    if [ "$sub_count" -gt 0 ]; then
-        local sub_cats=$(echo "$json" | jq -r --arg id "$main_id" '.[] | select(.id == ($id|tonumber)) | .subCategory[] | "\(.name)\t\(.id)"')
-        local selected_sub=$(echo -e "All $main_name\t$main_id\n$sub_cats" | fzf --delimiter $'\t' --with-nth 1 --header "Select Sub-Category" --prompt "$main_name > ")
-        if [ -n "$selected_sub" ]; then
-            final_id=$(echo "$selected_sub" | cut -f2)
-            title_prefix="$main_name > $(echo "$selected_sub" | cut -f1)"
-        else
-             return 0 
-        fi
-    fi
-    
-    # Final destination: Browse the actual media items for the selected category
-    browse_posts "$final_id" "$title_prefix" "$initial_query"
-}
+    if all(importable(m) for m in need):
+        return
+    if not venv_has():
+        create_env()
+    vp = str(venv_python())
+    os.execv(vp, [vp, os.path.abspath(sys.argv[0])] + sys.argv[1:])
 
-# The actual post browsing UI. Supports background loading to keep UI fast.
-browse_posts() {
-    local cat_id="$1"
-    local cat_name="$2"
-    
-    # Local category cache to allow near-instant re-entry into the same category
-    local CACHE_DIR="$HOME/.cache/ftpplay/categories"
-    mkdir -p "$CACHE_DIR"
-    local cache_file="$CACHE_DIR/${cat_id}.tsv"
-    local lock_file="$SESSION_TMP/fetch_${cat_id}.lock"
-    
-    # 1. Background Lazy Fetch:
-    # We spawn a background process to refresh the cache without blocking the user.
-    # We use a directory lock to prevent multiple simultaneous fetches for the same ID.
-    (
-        if mkdir "$lock_file" 2>/dev/null; then
-            trap "rmdir '$lock_file'" EXIT
-            tmp_cache="${cache_file}.tmp"
-            fetch_category_data "$cat_id" > "$tmp_cache" # Fetch fresh data
-            mv "$tmp_cache" "$cache_file"                # Atomic update
-        fi
-    ) & disown
-    
-    local S_PATH=$(realpath "$0")
-    local header_info="$cat_name | Ctrl-R: Refresh List"
-    local FETCH_CMD="$S_PATH --fetch-category-data '$cat_id'"
 
-    # 2. Dynamic Selection (Internal Stream)
-    # If the cache file doesn't exist yet (first visit), we must stream data
-    # directly from the fetch command into fzf so the user sees results arriving.
-    if [ ! -f "$cache_file" ]; then
-        local selected=$(eval "$FETCH_CMD" | tee "$cache_file" | fzf --delimiter $'\t' --with-nth 1 \
-            --header "$header_info" --prompt "Search (Loading...) > " \
-            --bind "ctrl-r:reload($FETCH_CMD | tee '$cache_file')" \
-            --preview "$S_PATH --preview-handler 'CircleFTP' {1} {2} {3} {4} {5} \$FZF_PREVIEW_COLUMNS \$FZF_PREVIEW_LINES" \
-            --preview-window=right:60%:wrap --layout=reverse --cycle)
-            
-         if [ -z "$selected" ]; then return 0; fi
-             
-         IFS=$'\t' read -r sel_title sel_link sel_img sel_pid sel_rest <<< "$selected"
-         play_selection "CircleFTP" "$sel_title" "$sel_link" "$sel_img" "$sel_pid" "$cat_id" "$cat_name"
-    fi
-    
-    # 3. Standard Selection (Cached)
-    # If cache exists, we read from it instantly. This is the main browsing loop.
-    while true; do
-        local selected=$(cat "$cache_file" | fzf --delimiter $'\t' --with-nth 1 \
-            --header "$header_info" --prompt "Search > " \
-            --bind "ctrl-r:reload($FETCH_CMD | tee '$cache_file')" \
-            --preview "$S_PATH --preview-handler 'CircleFTP' {1} {2} {3} {4} {5} \$FZF_PREVIEW_COLUMNS \$FZF_PREVIEW_LINES" \
-            --preview-window=right:60%:wrap --layout=reverse --cycle)
-            
-        if [ -z "$selected" ]; then return 0; fi
-        
-        # Destructure and Play
-        local sel_title=$(echo "$selected" | cut -f1)
-        local sel_link=$(echo "$selected" | cut -f2)
-        local sel_img=$(echo "$selected" | cut -f3)
-        local sel_pid=$(echo "$selected" | cut -f4)
-        play_selection "CircleFTP" "$sel_title" "$sel_link" "$sel_img" "$sel_pid" "$cat_id" "$cat_name"
-    done
-}
+# ============================================================================
+# Target selection for CLI use
+# ============================================================================
+def resolve_cast_target(cfg: dict, device: str | None, save: bool = True) -> Target:
+    if device:
+        if re.fullmatch(r"\d+(\.\d+){3}", device):
+            return Target("cast", name=device, host=device)
+        found = [d for d in discover_cast() if d["name"].lower() == device.lower()] or \
+                [d for d in discover_cast() if device.lower() in d["name"].lower()]
+        if not found:
+            raise RuntimeError(f"No Chromecast named '{device}' found. Run: ftpplay devices")
+        d = found[0]
+        return Target("cast", d["name"], d["host"], d["port"], d["uuid"])
+    t = Target.from_cfg(cfg["target"], cfg)
+    if t.kind == "cast" and t.host:
+        return t
+    devs = discover_cast()
+    if len(devs) == 1:
+        d = devs[0]
+        t = Target("cast", d["name"], d["host"], d["port"], d["uuid"])
+        if save:
+            cfg["target"] = t.to_cfg()
+            save_config(cfg)
+        say(f"Using Chromecast '{t.name}' (saved as default).")
+        return t
+    if not devs:
+        raise RuntimeError("No Chromecast found on this network. Run 'ftpplay doctor' to diagnose.")
+    raise RuntimeError("Several Chromecasts found: " + ", ".join(d["name"] for d in devs) +
+                       ". Pick one with --device NAME or run 'ftpplay devices'.")
 
-# --- Playback Engine ---
 
-# Handles the transition from TUI selection to media player (mpv/vlc).
-# This function is responsible for API resolution, Playlist generation, and Android Intent handling.
-play_selection() {
-    local source="$1"; local title="$2"; local link="$3"; local img="$4"; local pid="$5"; local cid="$6"; local cname="$7"
-    
-    # Persist the choice immediately to history
-    [ -n "$pid" ] && save_state "$title" "$link" "$img" "$pid" "$cid" "$cname"
-    
-    echo "Resolving: $title..."
-    local video_url=""
-    
-    # API Resolution Logic
-    if [ "$source" == "CircleFTP" ]; then
-        video_url=$(resolve_circleftp "$link")
-        
-        # Series Logic: If the API returns a JSON list (starts with '['), it's a TV series.
-        if [[ "$video_url" == "["* ]]; then
-            # We create a temporary M3U playlist file.
-            # This allows mpv to treat the season as a playlist, enabling Next/Prev episode keybinds.
-            SAN_TITLE=$(echo "$title" | sed 's/[^a-zA-Z0-9]/_/g')
-            PLAYLIST_FILE="$HOME/.ftpplay/${SAN_TITLE}.m3u"
-            mkdir -p "$(dirname "$PLAYLIST_FILE")"
-            
-            # Generate M3U content from the JSON array
-            echo "#EXTM3U" > "$PLAYLIST_FILE"
-            echo "$video_url" | jq -r '.[].episodes[] | "#EXTINF:-1,\(.title)\n\(.link)"' >> "$PLAYLIST_FILE"
-            
-            # Debug Output (User Requested)
-            echo -e "\n\033[1;35m[Playlist Debug]\033[0m"
-            echo "File: $PLAYLIST_FILE"
-            echo "---------------------------------------------------"
-            cat "$PLAYLIST_FILE"
-            echo "---------------------------------------------------"
+# ============================================================================
+# doctor / devices
+# ============================================================================
+def doctor(fix: bool = False) -> int:
+    cfg = load_config()
+    problems = 0
 
-            # Allow user to pick a specific episode if --choose was used.
-            if [ "$CHOOSE_EPISODE" = true ]; then
-                EP_DATA=$(echo "$video_url" | jq -r '.[].episodes[] | "\(.title)\t\(.link)"')
-                SEL_EP=$(echo "$EP_DATA" | fzf --delimiter $'\t' --with-nth 1 --header "Select Episode")
-                [ -n "$SEL_EP" ] && video_url=$(echo "$SEL_EP" | cut -f2) || return
-            else
-                # Default: Play the whole playlist starting from Ep 1
-                video_url="$PLAYLIST_FILE"
-            fi
-        fi
-    fi
-    
-    # Final check: Bail if we couldn't find a stream URL.
-    if [ -z "$video_url" ] || [ "$video_url" == "null" ]; then
-        echo "Error: Could not resolve video link."; read -p "Press Enter..."; return
-    fi
-    
-    # Hand off to Media Player (Android/Termux specific logic)
-    if [ "$IS_TERMUX" = true ] && [ "$PLAYER" != "mpv" ]; then
-        # Termux Storage Handoff Strategy
-        # External players (VLC, MPV-Android) run in their own sandbox.
-        # They CANNOT read files in Termux's private home directory.
-        # We must copy generated playlists (.m3u) to a public directory (like /Download).
-        
-        if [[ "$video_url" == *".m3u" || "$video_url" == *".m3u8" ]]; then
-             # Identify a writable public download directory
-             local public_dir=""
-             for d in "/storage/emulated/0/Download" "/sdcard/Download" "$HOME/storage/downloads"; do
-                 if [ -d "$d" ] && [ -w "$d" ]; then public_dir="$d/ftpplay_playlists"; break; fi
-             done
-             
-             # Perform the Copy
-             if [ -n "$public_dir" ]; then
-                  mkdir -p "$public_dir"
-                  local filename=$(basename "$video_url")
-                  cp "$video_url" "$public_dir/$filename"
-                  video_url="$public_dir/$filename"
-                  echo "Playlist copied to public storage: $video_url"
-             else
-                  # Fatal Error if no storage access
-                  echo -e "\n\033[1;31mError: Cannot write to public storage.\033[0m"
-                  echo "Please run 'termux-setup-storage' to grant permissions."
-                  echo "External players cannot read playlists from private storage."
-                  read -p "Press Enter to continue..."
-                  return
-             fi
-        fi
+    def row(ok, label, detail="", hint=""):
+        nonlocal problems
+        mark = "\033[32m✓\033[0m" if ok is True else ("\033[33m!\033[0m" if ok is None else "\033[31m✗\033[0m")
+        print(f" {mark} {label}" + (f"  \033[2m{detail}\033[0m" if detail else ""))
+        if ok is False:
+            problems += 1
+        if hint and ok is not True:
+            print(f"     → {hint}")
 
-        # Android Intent Dispatcher
-        # We use 'am start' to launch the external Android Activity.
-        echo "Launching external player ($PLAYER)..."
-        local intent_args=""
-        case "$PLAYER" in
-            mpvex) 
-                # Use Package Mode (-p) for mpvEx (Marlboro Advance Fork) target
-                intent_args="-p app.marlboroadvance.mpvex" 
-                ;;
-            vlc)   
-                # Use Component Mode (-n) for VLC as it's the most reliable method for VLC
-                intent_args="-n org.videolan.vlc/org.videolan.vlc.gui.video.VideoPlayerActivity" 
-                ;;
-            *)     echo "Unknown player for Android: $PLAYER"; read -p "Press Enter..."; return ;;
-        esac
-        
-        # Ensure local paths have file:// scheme for Intents.
-        # Modern Android builds often require valid URIs, not just paths.
-        if [[ "$video_url" == "/"* ]]; then
-            video_url="file://$video_url"
-        fi
-        
-        # Determine MIME Types for robust resolution.
-        # Without this, Android might fail to match the file extension to the player.
-        local mime_type=""
-        if [[ "$video_url" == *".m3u" || "$video_url" == *".m3u8" ]]; then
-            mime_type="audio/x-mpegurl" # Standard M3U mime, works for video players too
-        elif [[ "$video_url" == *".mp4" ]]; then
-            mime_type="video/mp4"
-        elif [[ "$video_url" == *".mkv" ]]; then
-            mime_type="video/x-matroska"
-        else
-            mime_type="video/*" # Generic fallback
-        fi
-        
-        # Debug the exact command for troubleshooting
-        echo "DEBUG: am start --user 0 -a android.intent.action.VIEW -d \"$video_url\" -t \"$mime_type\" $intent_args"
-        
-        # Execute the Intent
-        am start --user 0 -a android.intent.action.VIEW -d "$video_url" -t "$mime_type" $intent_args >/dev/null
-    else
-        # Standard Desktop Execution / Native Termux mpv
-        # Simply calls the binary with the URL.
-        if [ "$PLAYER" == "vlc" ]; then
-             vlc "$video_url"
-        else
-             mpv "$video_url"
-        fi
-    fi
-}
+    print(f"\n\033[1mftpplay {VERSION} doctor\033[0m\n")
+    v = sys.version_info
+    row(v >= (3, 9), "Python", f"{v.major}.{v.minor}.{v.micro}", "Need 3.9+. " + python_install_hint())
 
-# --- History View ---
+    ready = (all(importable(m) for m in ("textual", "pychromecast")) or venv_has())
+    if not ready and fix:
+        create_env()
+        ready = venv_has()
+    row(ready, "UI + Chromecast libraries (textual, pychromecast)", "venv: " + str(VENV_DIR) if venv_has() else "",
+        "Run:  ftpplay doctor --fix   (creates a private venv; on Debian/Ubuntu you may need: sudo apt install python3-venv)")
 
-# Simple UI for browsing locally saved history JSON.
-show_history() {
-    init_state
-    local history_json=$(jq -r '.history' "$STATE_FILE")
-    
-    # Check if empty
-    [ $(echo "$history_json" | jq '. | length') -eq 0 ] && { echo "History is empty."; read -p "Press Enter..."; return; }
-    
-    # Format for fzf
-    local posts=$(echo "$history_json" | jq -r '.[] | "\(.title | gsub("[\t\n\r]"; " "))\t\(.link)\t\(.image)\t\(.id)\tHistorical Playback"')
-    
-    # Display Selection Menu
-    local S_PATH=$(realpath "$0")
-    local selected=$(echo "$posts" | fzf --delimiter $'\t' --with-nth 1 \
-        --header "Recent / History" --prompt "History > " \
-        --preview "$S_PATH --preview-handler 'History' {1} {2} {3} {4} {5} \$FZF_PREVIEW_COLUMNS \$FZF_PREVIEW_LINES" \
-        --preview-window=right:60%:wrap --layout=reverse)
-    
-    if [ -n "$selected" ]; then
-        IFS=$'\t' read -r sel_title sel_link sel_img sel_pid sel_rest <<< "$selected"
-        play_selection "History" "$sel_title" "$sel_link" "$sel_img" "$sel_pid"
-    fi
-}
+    imgs = (importable("textual_image") and importable("PIL")) or venv_has(("textual_image", "PIL"))
+    if not imgs and fix and venv_python().exists():
+        subprocess.run([str(venv_python()), "-m", "pip", "install", "-q", "--disable-pip-version-check", *OPTIONAL_PACKAGES])
+        imgs = venv_has(("textual_image", "PIL"))
+    proto = ""
+    if imgs:
+        py = sys.executable if importable("textual_image") else str(venv_python())
+        r = subprocess.run([py, "-c", "from textual_image.renderable import Image as I; print(I.__name__)"],
+                           capture_output=True, text=True)
+        proto = {"TGPImage": "Kitty graphics (real images)", "SixelImage": "Sixel (real images)",
+                 "HalfcellImage": "half-block colours", "UnicodeImage": "unicode blocks"}.get(r.stdout.strip(), r.stdout.strip())
+    if fix:
+        try:
+            (CACHE_DIR / "no_images").unlink()
+        except OSError:
+            pass
+    row(imgs or None, "Poster images (textual-image, pillow)", proto or "optional",
+        "Run:  ftpplay doctor --fix   (the app also installs them itself on next start)")
 
-# --- Entry Point & CLI Logic ---
+    t0 = time.time()
+    try:
+        n = len(Api(cfg["api"]).categories())
+        row(True, "CircleFTP API", f"{cfg['api']} · {n} categories · {int((time.time() - t0) * 1000)} ms")
+    except ApiError as e:
+        row(False, "CircleFTP API", str(e), "Check your internet / the server address (config: api, or env FTPPLAY_API).")
 
-show_help() {
-    echo -e "Usage: ftpplay [QUERY] [OPTIONS]\n\nOptions:\n  --browse     Open in Library Mode\n  --choose     Select episode in series\n  -c, --continue Resume last played\n  --help       Show this documentation"
-}
+    lib = LibraryIndex(Api(cfg["api"]))
+    if lib.load():
+        age = (time.time() - lib.saved_at) / 3600
+        row(True if lib.complete else None, "Library index (fast whole-library search)",
+            f"{len(lib):,} titles · updated {age:.0f} h ago" + ("" if lib.complete else " · incomplete"),
+            "Run: ftpplay index --full")
+    else:
+        row(None, "Library index (fast whole-library search)", "not built yet", "It builds itself on first start, or run: ftpplay index")
 
-# Default Flags Initialization
-SEARCH_QUERY=""; CHOOSE_EPISODE=false; BROWSE_MODE=false; RESUME_LAST=false
+    player = choose_player(cfg)
+    if is_termux():
+        row(have("am"), "Android intents (am)", "Termux", "Install Termux:API / use a recent Termux build.")
+        row(True if player != "mpv" else None, f"Player: {player}", "needs the VLC / mpvEx Android app installed")
+    else:
+        row(have(player), f"Player: {player}", shutil.which(player) or "", f"Install it, e.g. sudo apt install {player}")
 
-# Default Player Selection Strategy
-PLAYER="mpv" # Default player for Desktop Linux (TUI native)
+    t = Target.from_cfg(cfg["target"], cfg)
+    row(True, "Default device", t.label())
+    if t.kind == "cast" and t.host:
+        try:
+            socket.create_connection((t.host, t.port or CAST_PORT), 3).close()
+            row(True, f"Chromecast reachable at {t.host}:{t.port}")
+        except OSError as e:
+            row(False, f"Chromecast reachable at {t.host}:{t.port}", str(e), "Is the TV on? Same Wi-Fi / VLAN? Re-pick with: ftpplay devices")
+    if t.kind == "ssh":
+        s = cfg["ssh"]
+        ok = have("ssh") and subprocess.run(["ssh", *ssh_opts(cfg), f"{s['user']}@{s['host']}", "true"], capture_output=True).returncode == 0
+        row(ok, f"SSH to TV ({s['user']}@{s['host']}:{s['port']})", "", "Run ssh-copy-id, or use Chromecast: ftpplay devices")
 
-# Detect Termux Environment
-if [[ "$(uname -o 2>/dev/null)" == "Android" ]]; then
-    IS_TERMUX=true
-    PLAYER="vlc" # Smart Default: Use VLC on Android (More reliable/compatible)
-else
-    IS_TERMUX=false
-fi
+    if t.kind == "adb":
+        if not have("adb"):
+            row(False, "adb command", "", adb_install_hint())
+        else:
+            try:
+                row(True, f"ADB connection to {adb_connect(cfg, t.host)}")
+            except RuntimeError as e:
+                row(False, f"ADB connection to {t.host or '?'}", str(e))
 
-# Argument Parsing Loop
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --browse) BROWSE_MODE=true; shift ;;
-        --choose) CHOOSE_EPISODE=true; shift ;;
-        --player) PLAYER="$2"; shift 2 ;; # Allow overrides (e.g., --player mpvex)
-        -c|--continue) RESUME_LAST=true; shift ;;
-        --help) show_help; exit 0 ;;
-        *) SEARCH_QUERY="$1"; shift ;;    # Treat positional args as search query
-    esac
-done
+    if ready and (importable("pychromecast") or venv_has()):
+        if importable("pychromecast"):
+            try:
+                devs = discover_cast(4)
+                row(bool(devs), "Chromecast discovery", ", ".join(d["name"] for d in devs) or "none found",
+                    "TV must be on, same network; mDNS (UDP 5353) must not be blocked.")
+            except Exception as e:
+                row(False, "Chromecast discovery", str(e))
+        else:
+            row(None, "Chromecast discovery", "skipped (run 'ftpplay devices' to scan)")
+    print()
+    print("\033[32mAll good.\033[0m\n" if problems == 0 else f"\033[33m{problems} problem(s) found - see the → hints above.\033[0m\n")
+    return 0 if problems == 0 else 1
 
-# Start-up Initialization:
-# 1. Cleanup old temp files (Session Cleanup)
-# 2. Check for missing dependencies (curl, jq, fzf)
 
-# We use TMPDIR for Termux compatibility, defaulting to /tmp for standard Linux.
-BASE_TMP="${TMPDIR:-/tmp}"
-SESSION_TMP="$BASE_TMP/ftpplay_session"
+def logs_cmd(follow: bool = False, lines: int = 80) -> int:
+    if not LOG_FILE.exists():
+        print(f"No cast log yet ({LOG_FILE}). Play something on a Chromecast first.")
+        return 0
+    try:
+        tail = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]
+        print("\n".join(tail))
+        if follow:
+            with open(LOG_FILE, encoding="utf-8", errors="replace") as f:
+                f.seek(0, 2)
+                while True:
+                    line = f.readline()
+                    if line:
+                        print(line, end="", flush=True)
+                    else:
+                        time.sleep(0.3)
+    except KeyboardInterrupt:
+        pass
+    return 0
 
-# Nuclear cleanup of previous session data (User Requested)
-rm -rf "$SESSION_TMP"
-mkdir -p "$SESSION_TMP"
-# We still set a trap to clean up on exit, but the startup clean ensures we're fresh.
-trap "rm -rf '$SESSION_TMP'" EXIT
 
-# Dependency Check
-DEPENDENCIES=("curl" "jq" "fzf" "mpv"); for dep in "${DEPENDENCIES[@]}"; do
-    ! command -v "$dep" &> /dev/null && { echo "Error: $dep is not installed."; exit 1; }
-done
+def index_cmd(full: bool) -> int:
+    cfg = load_config()
+    lib = LibraryIndex(Api(cfg["api"]))
+    lib.load()
+    say(f"{'Rebuilding' if full or lib.needs_full() else 'Updating'} the library index "
+        f"({len(lib):,} titles cached)…")
 
-# Main Execution Switch
-# This is the entry point for the script's primary workflows based on input.
+    def prog(n):
+        sys.stdout.write(f"\r  {n:,} titles…")
+        sys.stdout.flush()
+    try:
+        added = lib.refresh(full=full or lib.needs_full(), progress=prog)
+    except ApiError as e:
+        print()
+        say(str(e), "err")
+        return 1
+    print()
+    say(f"{len(lib):,} titles indexed ({added:,} new)" + ("" if lib.complete else " — incomplete, run again to continue"),
+        "ok" if lib.complete else "warn")
+    return 0
 
-if [[ "$SEARCH_QUERY" == "http://"* || "$SEARCH_QUERY" == "https://"* ]]; then
-    # --- Direct URL Playback Workflow ---
-    # We detect if the user passed a direct HTTP link (e.g., from a browser or another script).
-    # If so, we play it immediately and bypass all interactive menus.
-    
-    echo -e "\n\033[1;36m[ Direct URL Detected ]\033[0m"
-    echo -e "Target: $SEARCH_QUERY\n"
-    
-    # Check if this is a CircleFTP API "content" link
-    if [[ "$SEARCH_QUERY" == *"/content/"* ]]; then
-        # If it's an API link, we use our play_selection engine to resolve and play.
-        # This handles series playlists automatically.
-        play_selection "CircleFTP" "Direct API Play" "$SEARCH_QUERY"
-    else
-        # --- Heuristic Series Detection (NEW in 1.3.0) ---
-        # If the user passed a direct file link (e.g. from an FTP browser),
-        # we check if this file belongs to a known series in the API.
-        
-        # 1. URL Decode and Extract Search Term
-        # We decode the URL and look at parent folders to identify the show.
-        DECODED_URL=$(printf '%b' "${SEARCH_QUERY//%/\\x}")
-        FOLDER_NAME=$(basename "$(dirname "$DECODED_URL")")
-        
-        # If the parent is "Season X", we go one level higher for the show name.
-        if [[ "$FOLDER_NAME" == "Season"* || "$FOLDER_NAME" == "Vol"* || "$FOLDER_NAME" == "Ep"* ]]; then
-             SEARCH_TERM=$(basename "$(dirname "$(dirname "$DECODED_URL")")")
-        else
-             SEARCH_TERM="$FOLDER_NAME"
-        fi
-        
-        # 2. Clean up search term (Remove years, audio tags, etc. for better API results)
-        SEARCH_TERM=$(echo "$SEARCH_TERM" | sed -E 's/\[.*\]//g; s/\(.*\)//g; s/ {2,}/ /g; s/^ //; s/ $//')
-        
-        echo -e "\033[1;30mHeuristic: Searching for series match: '$SEARCH_TERM'...\033[0m"
-        MATCHES=$(search_circleftp "$SEARCH_TERM")
-        
-        if [ -n "$MATCHES" ]; then
-             echo -e "\033[1;32mAuto-Detected Series Match in Library!\033[0m"
-             # Automate selection: We take the first match as the definitive series.
-             FINAL_MATCH=$(echo "$MATCHES" | head -n 1)
-             
-             if [ -n "$FINAL_MATCH" ]; then
-                 S_TITLE=$(echo "$FINAL_MATCH" | cut -f1)
-                 S_LINK=$(echo "$FINAL_MATCH" | cut -f2)
-                 S_IMAGE=$(echo "$FINAL_MATCH" | cut -f3)
-                 S_PID=$(echo "$FINAL_MATCH" | cut -f4)
-                 echo -e "Loading Playlist for: $S_TITLE..."
-                 play_selection "CircleFTP" "$S_TITLE" "$S_LINK" "$S_IMAGE" "$S_PID"
-                 exit 0
-             fi
-        fi
 
-        # --- Fallback to Direct Playback ---
-        # If no match found or user declined, play the single file.
-        save_state "Direct URL Play" "$SEARCH_QUERY" "" "0" "0" "Direct"
-        echo "Launching media player..."
-        if [ "$DRY_RUN" = "true" ]; then
-            echo "[DRY-RUN] mpv \"$SEARCH_QUERY\""
-            read -p "Press Enter to continue..."
-        else
-            mpv "$SEARCH_QUERY"
-        fi
-    fi
-    exit 0
-elif [ "$BROWSE_MODE" = "true" ] || [ -z "$SEARCH_QUERY" ]; then
-    # Infinite Library Browser Loop
-    # This is the default mode if no arguments are passed.
-    while true; do
-        browse_categories "$SEARCH_QUERY" || { echo "Exiting."; exit 0; }
-        SEARCH_QUERY=""
-    done
-else
-    # Quick Search Mode
-    # Use passed argument as a query, show results, play one, then exit.
-    search_circleftp "$SEARCH_QUERY" > "$SESSION_TMP/results.tsv"
-    if [ ! -s "$SESSION_TMP/results.tsv" ]; then echo "No results found."; exit 0; fi
-    
-    S_PATH=$(realpath "$0")
-    SELECTED=$(cat "$SESSION_TMP/results.tsv" | fzf --delimiter $'\t' --with-nth 1 \
-        --preview "$S_PATH --preview-handler 'CircleFTP' {1} {2} {3} {4} {5} \$FZF_PREVIEW_COLUMNS \$FZF_PREVIEW_LINES" \
-        --preview-window=right:60%:wrap --layout=reverse)
+def devices_cmd() -> int:
+    bootstrap(("pychromecast",))
+    cfg = load_config()
+    say("Scanning the network for Chromecast / Google TV devices (6 s)...")
+    devs = discover_cast(6)
+    if not devs:
+        say("No devices found. Is the TV on and on the same network? Try: ftpplay doctor", "warn")
+        return 1
+    cur = Target.from_cfg(cfg["target"], cfg)
+    for i, d in enumerate(devs, 1):
+        star = "●" if cur.kind == "cast" and cur.host == d["host"] else " "
+        print(f" {star} {i}. {d['name']:<28} {d['host']:<16} {d['model']}")
+    if not sys.stdin.isatty():
+        return 0
+    ans = input("\nSet default device [number, Enter to skip]: ").strip()
+    if ans.isdigit() and 1 <= int(ans) <= len(devs):
+        d = devs[int(ans) - 1]
+        cfg["target"] = Target("cast", d["name"], d["host"], d["port"], d["uuid"]).to_cfg()
+        save_config(cfg)
+        say(f"Default device: {d['name']}", "ok")
+    return 0
 
-    if [ -n "$SELECTED" ]; then
-        IFS=$'\t' read -r sel_title sel_link sel_img sel_pid sel_rest <<< "$SELECTED"
-        play_selection "CircleFTP" "$sel_title" "$sel_link" "$sel_img" "$sel_pid"
-    fi
-fi
+
+# ============================================================================
+# Non-interactive actions (CLI)
+# ============================================================================
+def play_media(cfg: dict, target: Target, state: State, media: Media, idx: int, player_override=None, dry_run=False,
+               only=False) -> str:
+    eps = [media.episodes[idx]] if only else media.episodes[idx:]
+    state.touch(media.post)
+    resume = state.resume_at(media.post.id, eps[0].url)
+    if target.kind == "cast":
+        msg = play_cast_cli(target, eps, resume, dry_run)
+    elif target.kind == "ssh":
+        msg = play_ssh(cfg, media.post.title, eps, choose_player(cfg, player_override), dry_run)
+    elif target.kind == "adb":
+        msg = play_adb(cfg, media.post.title, eps, choose_player(cfg, player_override), dry_run, target.host)
+    else:
+        msg = play_local(cfg, media.post.title, eps, choose_player(cfg, player_override), dry_run, detach=False)
+    if not dry_run:
+        state.mark(media.post.id, eps[0].url)
+    return msg
+
+
+def cmd_continue(cfg, target, state, args) -> int:
+    post = state.last_post()
+    if not post:
+        say("Nothing to continue yet.", "warn")
+        return 1
+    api = Api(cfg["api"])
+    media = api.resolve(post)
+    idx = state.next_index(post.id, media.episodes)
+    say(f"{post.title} — {media.episodes[idx].title}")
+    say(play_media(cfg, target, state, media, idx, args.player, args.dry_run), "ok")
+    return 0
+
+
+def cmd_url(cfg, target, state, args, url: str) -> int:
+    api = Api(cfg["api"])
+    if "/content/" in url:
+        media = api.resolve_link(url)
+        say(play_media(cfg, target, state, media, 0, args.player, args.dry_run), "ok")
+        return 0
+    decoded = urllib.parse.unquote(url)
+    folder = os.path.basename(os.path.dirname(decoded))
+    if re.match(r"(Season|Vol|Ep)", folder):
+        folder = os.path.basename(os.path.dirname(os.path.dirname(decoded)))
+    term = re.sub(r"\s{2,}", " ", re.sub(r"\[.*?\]|\(.*?\)", "", folder)).strip()
+    if term and sys.stdin.isatty():
+        try:
+            hits = api.search(term)
+        except ApiError:
+            hits = []
+        if hits:
+            ans = input(f"Library match: '{hits[0].title}'. Play it as a playlist? [Y/n] ").strip().lower()
+            if ans in ("", "y", "yes"):
+                media = api.resolve(hits[0])
+                idx = state.next_index(hits[0].id, media.episodes)
+                say(play_media(cfg, target, state, media, idx, args.player, args.dry_run), "ok")
+                return 0
+    eps = [Episode(os.path.basename(decoded) or "Direct URL", url)]
+    media = Media(Post(0, "Direct URL", ""), eps)
+    if target.kind == "cast":
+        say(play_cast_cli(target, eps, 0, args.dry_run), "ok")
+    elif target.kind == "ssh":
+        say(play_ssh(cfg, "Direct URL", eps, choose_player(cfg, args.player), args.dry_run), "ok")
+    elif target.kind == "adb":
+        say(play_adb(cfg, "Direct URL", eps, choose_player(cfg, args.player), args.dry_run, target.host), "ok")
+    else:
+        say(play_local(cfg, "Direct URL", eps, choose_player(cfg, args.player), args.dry_run, detach=False), "ok")
+    return 0
+
+
+# ============================================================================
+# Full-screen UI (Textual) - imported lazily so the core above works without it
+# ============================================================================
+def run_tui(cfg: dict, state: State, target: Target, args) -> int:
+    from rich.text import Text
+    from textual import on, work
+    from textual.app import App, ComposeResult
+    from textual.binding import Binding
+    from textual.containers import Horizontal, Vertical, VerticalScroll
+    from textual.screen import ModalScreen
+    from textual.widgets import DataTable, Footer, Header, Input, Label, OptionList, Static
+    from textual.widgets.option_list import Option
+    from textual.worker import get_current_worker
+
+    from textual.events import Click
+
+    PosterImage, poster_err = None, ""
+    if os.environ.get("FTPPLAY_NO_IMAGES"):
+        poster_err = "disabled (FTPPLAY_NO_IMAGES)"
+    else:
+        try:
+            import textual_image.widget  # noqa: F401  (must be imported before the app starts: it probes the terminal)
+        except ImportError:
+            mark = CACHE_DIR / "no_images"
+            if in_venv() and not mark.exists():
+                say("Installing poster-image support (one time)...")
+                r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check", *OPTIONAL_PACKAGES])
+                if r.returncode != 0:
+                    try:
+                        mark.parent.mkdir(parents=True, exist_ok=True)
+                        mark.write_text("pip failed; delete this file or run: ftpplay doctor --fix\n")
+                    except OSError:
+                        pass
+                import importlib
+                importlib.invalidate_caches()
+        try:
+            from textual_image.widget import Image as PosterImage
+        except Exception as e:
+            PosterImage = None
+            poster_err = "textual-image/pillow not installed" if isinstance(e, ImportError) else f"{type(e).__name__}: {e}"[:90]
+
+    api = Api(cfg["api"])
+    cache = CategoryCache()
+    lib = LibraryIndex(api)
+
+    class EpisodeScreen(ModalScreen):
+        BINDINGS = [
+            Binding("escape", "close", "Close"),
+            Binding("space", "toggle", "Watched on/off"),
+            Binding("m", "upto", "Mark up to here"),
+            Binding("o", "only", "Play only this"),
+        ]
+        DEFAULT_CSS = """
+        EpisodeScreen { align: center middle; }
+        #ep-box { width: 90%; max-width: 110; height: 85%; border: round $accent; background: $surface; padding: 0 1; }
+        #ep-title { text-style: bold; padding: 0 0 1 0; }
+        #ep-table { height: 1fr; }
+        #ep-help { color: $text-muted; padding-top: 1; }
+        """
+
+        def __init__(self, media: Media):
+            super().__init__()
+            self.media = media
+
+        def compose(self) -> ComposeResult:
+            with Vertical(id="ep-box"):
+                yield Static(Text(f"{self.media.post.title} · {len(self.media.episodes)} episodes"), id="ep-title")
+                yield DataTable(id="ep-table", cursor_type="row", zebra_stripes=True)
+                yield Static("Enter play from here (queues the rest) · o only this · space toggle watched · m mark up to here · Esc close",
+                             id="ep-help")
+
+        def on_mount(self) -> None:
+            t = self.query_one("#ep-table", DataTable)
+            t.add_column("", key="seen", width=3)
+            t.add_column("#", key="n", width=4)
+            t.add_column("Season", key="season", width=14)
+            t.add_column("Title", key="title")
+            w = state.watched(self.media.post.id)
+            for i, e in enumerate(self.media.episodes):
+                t.add_row(Text("✓" if e.url in w else "", style="green"), Text(str(i + 1)), Text(e.season), Text(e.title), key=str(i))
+            t.move_cursor(row=state.next_index(self.media.post.id, self.media.episodes))
+            t.focus()
+
+        def cursor_idx(self) -> int:
+            return self.query_one("#ep-table", DataTable).cursor_row
+
+        @on(DataTable.RowSelected)
+        def episode_selected(self, event: DataTable.RowSelected) -> None:
+            self.dismiss((int(event.row_key.value), False))
+
+        def action_only(self) -> None:
+            self.dismiss((self.cursor_idx(), True))
+
+        def action_close(self) -> None:
+            self.dismiss(None)
+
+        def set_watched(self, i: int, val: bool) -> None:
+            e = self.media.episodes[i]
+            state.mark(self.media.post.id, e.url, val)
+            self.query_one("#ep-table", DataTable).update_cell(str(i), "seen", Text("✓" if val else "", style="green"))
+
+        def action_toggle(self) -> None:
+            i = self.cursor_idx()
+            self.set_watched(i, self.media.episodes[i].url not in state.watched(self.media.post.id))
+
+        def action_upto(self) -> None:
+            for i in range(self.cursor_idx() + 1):
+                self.set_watched(i, True)
+
+    class DeviceScreen(ModalScreen):
+        BINDINGS = [Binding("escape", "close", "Close"), Binding("r", "rescan", "Rescan")]
+        DEFAULT_CSS = """
+        DeviceScreen { align: center middle; }
+        #dev-box { width: 70; height: auto; max-height: 85%; border: round $accent; background: $surface; padding: 1 2; }
+        #dev-title { text-style: bold; }
+        #dev-list { height: auto; max-height: 14; margin: 1 0; }
+        #dev-help { color: $text-muted; }
+        """
+
+        def __init__(self, current: Target):
+            super().__init__()
+            self.cur_target = current
+            self.devs: list = []
+            self.scanning = True
+
+        def compose(self) -> ComposeResult:
+            with Vertical(id="dev-box"):
+                yield Static("Where do you want to play?", id="dev-title")
+                yield OptionList(id="dev-list")
+                yield Input(placeholder="Add a Chromecast by IP address, then Enter", id="dev-ip")
+                yield Static("", id="dev-help")
+
+        def on_mount(self) -> None:
+            self.refresh_options()
+            self.query_one("#dev-list", OptionList).focus()
+            self.scan()
+
+        def bullet(self, same: bool) -> str:
+            return "● " if same else "  "
+
+        def refresh_options(self) -> None:
+            ol = self.query_one("#dev-list", OptionList)
+            ol.clear_options()
+            c = self.cur_target
+            opts = [Option(Text(self.bullet(c.kind == "local") + "💻 This device (" + choose_player(cfg) + ")"), id="local")]
+            if cfg["ssh"].get("host"):
+                opts.append(Option(Text(self.bullet(c.kind == "ssh") + f"📺 Android TV via SSH ({cfg['ssh']['host']})"), id="ssh"))
+            ah = adb_host(cfg, c.host if c.kind == "adb" else "") or (self.devs[0]["host"] if self.devs else "")
+            opts.append(Option(Text(self.bullet(c.kind == "adb") + f"🔌 Android TV via ADB ({ah or 'TV address from scan / config'})"), id="adb"))
+            for i, d in enumerate(self.devs):
+                same = c.kind == "cast" and c.host == d["host"]
+                opts.append(Option(Text(self.bullet(same) + f"📡 {d['name']}  ({d['host']})"), id=f"cast:{i}"))
+            if c.kind == "cast" and not any(d["host"] == c.host for d in self.devs):
+                opts.append(Option(Text("● 📡 " + (c.name or c.host) + f"  ({c.host}, saved)"), id="saved"))
+            ol.add_options(opts)
+            self.query_one("#dev-help", Static).update(
+                Text("Scanning the network for Chromecasts…" if self.scanning else
+                     f"{len(self.devs)} Chromecast(s) found · r rescan · Esc close"))
+
+        @work(thread=True, exclusive=True, group="scan")
+        def scan(self) -> None:
+            self.scanning = True
+            try:
+                devs = discover_cast(6)
+            except Exception as e:
+                devs = []
+                self.app.call_from_thread(self.app.notify, f"Scan failed: {e}", severity="error")
+            self.devs = devs
+            self.scanning = False
+            self.app.call_from_thread(self.refresh_options)
+
+        def action_rescan(self) -> None:
+            self.scanning = True
+            self.refresh_options()
+            self.scan()
+
+        def action_close(self) -> None:
+            self.dismiss(None)
+
+        @on(OptionList.OptionSelected)
+        def device_chosen(self, event: OptionList.OptionSelected) -> None:
+            oid = event.option.id
+            if oid == "local":
+                self.dismiss(Target("local"))
+            elif oid == "ssh":
+                self.dismiss(Target("ssh", name=cfg["ssh"]["host"], host=cfg["ssh"]["host"]))
+            elif oid == "adb":
+                host = adb_host(cfg, self.cur_target.host if self.cur_target.kind == "adb" else "") or (self.devs[0]["host"] if self.devs else "")
+                if not host:
+                    self.app.notify("No TV address yet: let the scan finish, or set adb.host in " + str(CONFIG_FILE), severity="warning")
+                    return
+                cfg["adb"]["host"] = host
+                self.dismiss(Target("adb", name=host, host=host))
+            elif oid == "saved":
+                self.dismiss(self.cur_target)
+            elif oid and oid.startswith("cast:"):
+                d = self.devs[int(oid.split(":")[1])]
+                self.dismiss(Target("cast", d["name"], d["host"], d["port"], d["uuid"]))
+
+        @on(Input.Submitted, "#dev-ip")
+        def ip_submitted(self, event: Input.Submitted) -> None:
+            ip = event.value.strip()
+            if re.fullmatch(r"\d+(\.\d+){3}", ip):
+                self.dismiss(Target("cast", name=ip, host=ip))
+            else:
+                self.app.notify("Enter an IPv4 address like 192.168.1.50", severity="warning")
+
+    class LogScreen(ModalScreen):
+        BINDINGS = [
+            Binding("escape", "close", "Close"),
+            Binding("l", "close", "Close", show=False),
+            Binding("v", "verbose", "Verbose on/off"),
+            Binding("c", "clear", "Clear"),
+        ]
+        DEFAULT_CSS = """
+        LogScreen { align: center middle; }
+        #lg-box { width: 96%; height: 92%; border: round $accent; background: $surface; padding: 0 1; }
+        #lg-title { text-style: bold; }
+        #lg-sub { color: $text-muted; }
+        #lg-log { height: 1fr; }
+        #lg-help { color: $text-muted; }
+        """
+        COLORS = {"ERROR": "bold red", "WARN": "yellow", "INFO": "", "DEBUG": "dim"}
+
+        def compose(self) -> ComposeResult:
+            from textual.widgets import RichLog
+            with Vertical(id="lg-box"):
+                yield Static("Chromecast log", id="lg-title")
+                yield Static(id="lg-sub")
+                yield RichLog(id="lg-log", wrap=True, markup=False, highlight=False, auto_scroll=True)
+                yield Static("v verbose (raw receiver messages) · c clear · Esc close · full log: " + str(LOG_FILE), id="lg-help")
+
+        def on_mount(self) -> None:
+            self._n = 0
+            self.set_interval(0.4, self.pull)
+            self.pull()
+
+        def pull(self) -> None:
+            from textual.widgets import RichLog
+            log = self.query_one("#lg-log", RichLog)
+            for seq, ts, level, src, msg in CASTLOG.since(self._n):
+                t = Text()
+                t.append(f"{ts} ", style="dim")
+                t.append(f"{level:<5} ", style=self.COLORS.get(level, ""))
+                if src != "ftpplay":
+                    t.append(f"[{src}] ", style="dim cyan")
+                t.append(msg, style=self.COLORS.get(level, "") if level in ("ERROR", "WARN") else "")
+                log.write(t)
+                self._n = seq + 1
+            app = self.app
+            sess = getattr(app, "cast_session", None)
+            who = (sess.target.name or sess.target.host) if sess else app.dest.label()
+            self.query_one("#lg-sub", Static).update(
+                f"Device: {who}   ·   verbose: {'ON' if cast_verbose() else 'off'}   ·   {len(CASTLOG.items)} entries"
+                + ("" if CASTLOG.items else "   (nothing yet — play something on the Chromecast)"))
+
+        def action_verbose(self) -> None:
+            set_cast_verbose(not cast_verbose())
+
+        def action_clear(self) -> None:
+            from textual.widgets import RichLog
+            CASTLOG.clear()
+            self.query_one("#lg-log", RichLog).clear()
+
+        def action_close(self) -> None:
+            self.dismiss(None)
+
+    class RemoteScreen(ModalScreen):
+        BINDINGS = [
+            Binding("escape", "close", "Close (keeps playing)"),
+            Binding("space", "toggle", "Pause / play"),
+            Binding("left", "seek(-10)", "−10 s"),
+            Binding("right", "seek(10)", "+10 s"),
+            Binding("shift+left", "seek(-60)", "−1 min"),
+            Binding("shift+right", "seek(60)", "+1 min"),
+            Binding("up", "vol(0.05)", "Volume +"),
+            Binding("down", "vol(-0.05)", "Volume −"),
+            Binding("n", "next", "Next"),
+            Binding("p", "prev", "Previous"),
+            Binding("s", "stop", "Stop"),
+        ]
+        DEFAULT_CSS = """
+        RemoteScreen { align: center middle; }
+        #rc-box { width: 72; height: auto; border: round $accent; background: $surface; padding: 1 2; }
+        #rc-body { height: auto; }
+        #rc-help { color: $text-muted; padding-top: 1; }
+        """
+
+        def compose(self) -> ComposeResult:
+            with Vertical(id="rc-box"):
+                yield Static(id="rc-body")
+                yield Static("space pause · ←/→ ±10 s (shift ±1 min) · ↑/↓ volume · n next · p previous · s stop · Esc close",
+                             id="rc-help")
+
+        def on_mount(self) -> None:
+            self.set_interval(0.5, self.redraw)
+            self.redraw()
+
+        def redraw(self) -> None:
+            self.query_one("#rc-body", Static).update(self.app.now_playing_text(full=True))
+
+        def action_close(self) -> None:
+            self.dismiss(None)
+
+        def action_toggle(self) -> None:
+            playing = (self.app.cast_info or {}).get("state") == "PLAYING"
+            self.app.cast_cmd("pause" if playing else "play")
+
+        def action_seek(self, delta: float) -> None:
+            self.app.cast_cmd("seek_by", float(delta))
+
+        def action_vol(self, delta: float) -> None:
+            self.app.cast_cmd("volume_by", float(delta))
+
+        def action_next(self) -> None:
+            self.app.cast_cmd("next")
+
+        def action_prev(self) -> None:
+            self.app.cast_cmd("prev")
+
+        def action_stop(self) -> None:
+            self.app.cast_cmd("stop")
+
+    class HelpScreen(ModalScreen):
+        BINDINGS = [Binding("escape", "close", "Close"), Binding("f1", "close", "Close", show=False),
+                    Binding("enter", "close", "Close", show=False)]
+        DEFAULT_CSS = """
+        HelpScreen { align: center middle; }
+        #hp-box { width: 86; max-width: 96%; height: auto; max-height: 94%; border: round $accent; background: $surface; padding: 1 2; }
+        """
+
+        def compose(self) -> ComposeResult:
+            def sec(t, rows):
+                out = Text(t + "\n", style="bold cyan")
+                for k, d in rows:
+                    out.append(f"  {k:<18}", style="bold yellow")
+                    out.append(d + "\n")
+                out.append("\n")
+                return out
+            tx = Text()
+            tx.append(sec("Find", [("type anything", "fuzzy search (words are AND-ed, like fzf)"),
+                                   ("↑ ↓  PgUp PgDn", "move in the list"),
+                                   ("Enter", "play / choose episode"),
+                                   ("Tab", "browse categories"),
+                                   ("Esc", "clear the search box"),
+                                   ("Ctrl+O", "continue the last show"),
+                                   ("Ctrl+R", "refresh the category")]))
+            tx.append(sec("Where to play", [("Ctrl+G  or  F2", "pick device (Chromecast / ADB / SSH / this PC)"),
+                                            ("Ctrl+L  or  F3", "cast log  (v = verbose)")]))
+            tx.append(sec("While casting", [("Ctrl+P", "pause / play"),
+                                            ("Ctrl+← / →", "seek ∓10 s    (Shift+← / → = ∓1 min)"),
+                                            ("Ctrl+N / Ctrl+B", "next / previous episode"),
+                                            ("Ctrl+↑ / ↓", "volume     (F6 = mute)"),
+                                            ("Ctrl+S", "stop"),
+                                            ("Ctrl+T", "big transport remote"),
+                                            ("click the bar", "seek to that point")]))
+            tx.append(sec("Episode list", [("Enter", "play from here, queue the rest"), ("o", "only this episode"),
+                                           ("Space", "toggle watched"), ("m", "mark everything up to here")]))
+            tx.append(Text("Ctrl+Q quits · playback on the TV keeps going.   CLI: ftpplay logs [-f] · ftpplay doctor", style="dim"))
+            with Vertical(id="hp-box"):
+                yield Static(tx)
+
+        def action_close(self) -> None:
+            self.dismiss(None)
+
+    class BrowseScreen(ModalScreen):
+        BINDINGS = [
+            Binding("escape", "close", "Close"),
+            Binding("down", "move(1)", "", show=False, priority=True),
+            Binding("up", "move(-1)", "", show=False, priority=True),
+            Binding("pagedown", "move(10)", "", show=False, priority=True),
+            Binding("pageup", "move(-10)", "", show=False, priority=True),
+            Binding("tab", "close", "", show=False, priority=True),
+        ]
+        DEFAULT_CSS = """
+        BrowseScreen { align: center middle; }
+        #br-box { width: 80; max-width: 96%; height: 80%; border: round $accent; background: $surface; padding: 0 1; }
+        #br-title { text-style: bold; color: $accent; padding: 0 1; }
+        #br-row { height: 1; margin: 1 0 1 0; }
+        #br-prompt { width: 2; color: $accent; text-style: bold; }
+        #br-input { border: none; background: transparent; padding: 0; height: 1; }
+        #br-input:focus { border: none; background: transparent; }
+        #br-list { height: 1fr; border: none; background: transparent; }
+        """
+
+        def __init__(self, entries: list):
+            super().__init__()
+            self.entries = entries
+
+        def compose(self) -> ComposeResult:
+            with Vertical(id="br-box"):
+                yield Static("Browse", id="br-title")
+                with Horizontal(id="br-row"):
+                    yield Label("❯", id="br-prompt")
+                    yield Input(placeholder="filter categories…", id="br-input")
+                yield OptionList(id="br-list")
+
+        def on_mount(self) -> None:
+            self.fill("")
+            self.query_one("#br-input", Input).focus()
+
+        def fill(self, q: str) -> None:
+            ol = self.query_one("#br-list", OptionList)
+            ol.clear_options()
+            ranked = []
+            for i, (oid, label) in enumerate(self.entries):
+                m = fuzzy(q, label)
+                if m is not None:
+                    ranked.append((-m[0], i, oid, label, m[1]))
+            ranked.sort()
+            ol.add_options([Option(hl_text(label, idx), id=oid) for _, _, oid, label, idx in ranked[:200]])
+            if ranked:
+                ol.highlighted = 0
+
+        @on(Input.Changed, "#br-input")
+        def changed(self, event: Input.Changed) -> None:
+            self.fill(event.value)
+
+        @on(Input.Submitted, "#br-input")
+        def submitted(self, event: Input.Submitted) -> None:
+            ol = self.query_one("#br-list", OptionList)
+            if ol.highlighted is not None and ol.option_count:
+                self.dismiss(ol.get_option_at_index(ol.highlighted).id)
+
+        @on(OptionList.OptionSelected, "#br-list")
+        def chosen(self, event: OptionList.OptionSelected) -> None:
+            self.dismiss(event.option.id)
+
+        def action_move(self, delta: int) -> None:
+            ol = self.query_one("#br-list", OptionList)
+            if not ol.option_count:
+                return
+            cur = ol.highlighted or 0
+            ol.highlighted = max(0, min(ol.option_count - 1, cur + delta))
+
+        def action_close(self) -> None:
+            self.dismiss(None)
+
+    class FtpPlay(App):
+        ENABLE_COMMAND_PALETTE = False
+        TITLE = "ftpplay"
+        MAX_ROWS = 300
+        CAST_ACTIONS = ("pause_toggle", "seek", "next", "prev", "stop", "vol", "mute", "remote")
+        MAIN_ACTIONS = ("browse", "continue_last", "devices", "logs", "refresh", "help", "list_move", "list_page",
+                        "clear_filter") + CAST_ACTIONS
+        CSS = """
+        Screen { background: $background; }
+        #topbar { height: 1; background: $primary-background; color: $text; padding: 0 1; }
+        #main { height: 1fr; }
+        #left { width: 58%; }
+        #searchrow { height: 1; margin: 1 2 0 2; }
+        #prompt { width: 2; color: $accent; text-style: bold; }
+        #search { border: none; background: transparent; padding: 0; height: 1; }
+        #search:focus { border: none; background: transparent; }
+        #posts { height: 1fr; margin: 1 0 0 1; border: none; background: transparent; scrollbar-size-vertical: 1; }
+        #posts > .datatable--cursor { background: $accent 28%; text-style: bold; }
+        #status { height: 1; padding: 0 2; color: $text-muted; }
+        #right { width: 42%; border-left: tall $primary-background; padding: 0 2; }
+        #poster { width: auto; height: 18; margin: 1 0 0 0; }
+        #poster.hidden { display: none; }
+        #now { height: auto; padding: 0 1; background: $boost; color: $text; }
+        #now.hidden { display: none; }
+        """
+        BINDINGS = [
+            Binding("tab", "browse", "Browse", priority=True),
+            Binding("ctrl+o", "continue_last", "Continue", priority=True),
+            Binding("ctrl+g,f2", "devices", "Device", priority=True),
+            Binding("ctrl+l,f3", "logs", "Log", priority=True),
+            Binding("ctrl+r", "refresh", "Refresh", priority=True, show=False),
+            Binding("f1", "help", "Help", priority=True),
+            Binding("ctrl+t", "remote", "Remote", priority=True),
+            Binding("ctrl+p", "pause_toggle", "Pause", priority=True),
+            Binding("ctrl+left", "seek(-10)", "−10s", priority=True),
+            Binding("ctrl+right", "seek(10)", "+10s", priority=True),
+            Binding("shift+left", "seek(-60)", "−1m", priority=True, show=False),
+            Binding("shift+right", "seek(60)", "+1m", priority=True, show=False),
+            Binding("ctrl+n", "next", "Next ep", priority=True),
+            Binding("ctrl+b", "prev", "Prev ep", priority=True, show=False),
+            Binding("ctrl+up", "vol(0.05)", "Vol+", priority=True, show=False),
+            Binding("ctrl+down", "vol(-0.05)", "Vol−", priority=True, show=False),
+            Binding("f6", "mute", "Mute", priority=True, show=False),
+            Binding("ctrl+s", "stop", "Stop", priority=True),
+            Binding("down", "list_move(1)", "", priority=True, show=False),
+            Binding("up", "list_move(-1)", "", priority=True, show=False),
+            Binding("pagedown", "list_page(1)", "", priority=True, show=False),
+            Binding("pageup", "list_page(-1)", "", priority=True, show=False),
+            Binding("escape", "clear_filter", "", priority=True, show=False),
+        ]
+
+        def __init__(self):
+            super().__init__()
+            self.dest = target
+            self.all_posts: list = []
+            self.cats: list = []
+            self.cur_view = {"kind": "none", "title": ""}
+            self.busy = False
+            self.cast_session: CastSession | None = None
+            self.cast_post: Post | None = None
+            self.cast_urls: set = set()
+            self.cast_info: dict = {}
+            self.cast_info_t = 0.0
+            self._last_url = None
+            self._last_frac = 0.0
+            self._last_pos_save = 0.0
+            self._prev_token = 0
+            self._warned: set = set()
+            self._search_timer = None
+            self._poster_note = ""
+            self._rows_w = 0
+            self.lib = lib
+            self.hl: dict = {}                 # post id -> highlight indices for the rows on screen
+            self.search_total = 0
+            self.view_seq = 0                  # bumped on every view change; stale workers compare against it
+            self._ignore_value = None          # value we set ourselves, so its Input.Changed is not treated as typing
+            self._previewed = None             # (post id, watched count) currently shown in the preview pane
+            self._render_sig = None            # what the list showed last time (to decide whether to keep the cursor)
+
+        # ---- layout ----
+        def compose(self) -> ComposeResult:
+            yield Static(id="topbar")
+            with Horizontal(id="main"):
+                with Vertical(id="left"):
+                    with Horizontal(id="searchrow"):
+                        yield Label("❯", id="prompt")
+                        yield Input(placeholder="Search movies & series…   (Tab: categories · F1: help)", id="search")
+                    yield DataTable(id="posts", cursor_type="row", zebra_stripes=False, show_header=False)
+                    yield Static("", id="status")
+                with VerticalScroll(id="right"):
+                    if PosterImage:
+                        yield PosterImage(id="poster", classes="hidden")
+                    yield Static(Text(""), id="preview")
+            yield Static("", id="now", classes="hidden")
+            yield Footer()
+
+        def on_mount(self) -> None:
+            try:
+                self.theme = cfg.get("theme") or "catppuccin-mocha"
+            except Exception:
+                pass
+            t = self.query_one("#posts", DataTable)
+            t.can_focus = False                       # the search box keeps focus: every key you type searches
+            self.update_topbar()
+            self.load_categories()
+            self.start_index(False)
+            self.set_interval(1.0, self.poll_cast)
+            self.set_interval(0.5, self.tick_now)
+            box = self.query_one("#search", Input)
+            if args.query:
+                self.set_box(args.query)
+                self.run_search(args.query)
+            else:
+                self.show_start()
+            box.focus()
+
+        def on_resize(self, event) -> None:
+            try:
+                self.query_one("#right").display = self.size.width >= 100
+                if PosterImage:
+                    self.query_one("#poster").styles.height = 18 if self.size.height >= 38 else 10
+                self.render_posts()
+                self.update_topbar()
+            except Exception:
+                pass
+
+        # ---- top bar ----
+        def dest_chip(self) -> str:
+            d = self.dest
+            return {"cast": "📡 ", "adb": "🔌 ", "ssh": "📺 "}.get(d.kind, "💻 ") + (d.name or d.host or "this device")
+
+        def crumb(self) -> str:
+            k = self.cur_view.get("kind")
+            if k == "cat":
+                return self.cur_view.get("title", "")
+            if k == "recent":
+                return "Recently watched"
+            if k == "search":
+                return "Search: " + self.cur_view.get("q", "")
+            return "Library"
+
+        def update_topbar(self) -> None:
+            left = Text()
+            left.append(" ftpplay ", style="bold reverse")
+            left.append("  " + self.crumb(), style="bold")
+            if self.all_posts:
+                left.append(f"   {len(self.all_posts)} titles" + ("…" if self.busy else ""), style="dim")
+            right = Text("Ctrl+G  " + self.dest_chip() + " ", style="dim")
+            pad = max(1, (self.size.width or 100) - 2 - left.cell_len - right.cell_len)
+            self.query_one("#topbar", Static).update(Text.assemble(left, " " * pad, right))
+
+        def update_subtitle(self) -> None:
+            self.update_topbar()
+
+        # ---- helpers ----
+        def toast(self, msg: str, severity: str = "information", timeout: float = 5) -> None:
+            self.notify(msg, severity=severity, timeout=timeout)
+
+        def thread_toast(self, msg: str, severity: str = "information", timeout: float = 6) -> None:
+            self.call_from_thread(self.notify, msg, severity=severity, timeout=timeout)
+
+        def current_post(self) -> Post | None:
+            t = self.query_one("#posts", DataTable)
+            if t.row_count == 0:
+                return None
+            try:
+                key = t.coordinate_to_cell_key(t.cursor_coordinate).row_key.value
+            except Exception:
+                return None
+            return next((p for p in self.all_posts if str(p.id) == key), None)
+
+        def set_status(self, text: str) -> None:
+            self.query_one("#status", Static).update(Text(text))
+
+        # ---- library index ----
+        def index_label(self) -> str:
+            if self.lib.building:
+                return f"indexing the library… {len(self.lib):,} titles so far"
+            return f"{len(self.lib):,} titles indexed" if len(self.lib) else "library index not built yet"
+
+        @work(thread=True, exclusive=True, group="index")
+        def start_index(self, full: bool) -> None:
+            lib = self.lib
+            try:
+                if not full and not len(lib):
+                    lib.load()
+                    if len(lib):
+                        self.call_from_thread(self.index_progress)
+                prog = lambda n: self.call_from_thread(self.index_progress)
+                added = lib.refresh(full=full or lib.needs_full(), progress=prog)
+            except Exception as e:                       # never take the app down over the index
+                clog(f"index failed: {e!r}", "ERROR")
+                self.thread_toast(f"Library index: {e}", "warning", 8)
+                added = 0
+            self.call_from_thread(self.index_done, added)
+
+        def index_progress(self) -> None:
+            if self.cur_view.get("kind") in ("search", "none", "recent") and self.query_one("#search", Input).value.strip():
+                self.set_status(self.index_label())
+
+        def index_done(self, added: int) -> None:
+            q = self.query_one("#search", Input).value.strip()
+            if len(q) >= 2 and self.cur_view.get("kind") in ("search", "none", "recent"):
+                self.run_search(q)                      # re-run with the complete index
+            else:
+                self.set_status(self.index_label())
+            if added:
+                clog(f"index: +{added} titles ({len(self.lib)} total)")
+
+        # ---- categories ----
+        @work(thread=True, exclusive=True, group="cats")
+        def load_categories(self) -> None:
+            try:
+                cats = api.categories()
+            except ApiError as e:
+                self.thread_toast(str(e) + "  (run: ftpplay doctor)", "error", 10)
+                cats = []
+            self.call_from_thread(self.fill_categories, cats)
+
+        def fill_categories(self, cats: list) -> None:
+            self.cats = cats
+            if not cats:
+                self.set_status("Could not load categories. Ctrl+R retries, or run: ftpplay doctor")
+
+        def action_browse(self) -> None:
+            entries = [("recent", "🕒  Recently watched"), ("library", "🔍  Entire library (search)")]
+            for c in sorted(self.cats, key=lambda x: str(x.get("name", "")).lower()):
+                name = str(c.get("name", "?"))
+                entries.append((f"cat:{c.get('id')}:{name}", name))
+                for s in c.get("subCategory") or []:
+                    label = f"{name} › {s.get('name', '?')}"
+                    entries.append((f"cat:{s.get('id')}:{label}", label))
+
+            def done(oid):
+                if not oid:
+                    return
+                if oid == "recent":
+                    self.clear_filter()
+                    self.show_recent()
+                elif oid == "library":
+                    self.set_view(kind="none", title="")
+                    self.set_posts([], False)
+                    q = self.query_one("#search", Input).value.strip()
+                    if len(q) >= 2:
+                        self.run_search(q)
+                elif oid.startswith("cat:"):
+                    _, cid, title = oid.split(":", 2)
+                    self.open_category(cid, title)
+            self.push_screen(BrowseScreen(entries), done)
+
+        def set_view(self, **view) -> int:
+            """Switch what the list shows. Returns the new sequence number; results that arrive for an
+            older sequence (slow request, cancelled thread) are dropped instead of overwriting the list."""
+            self.cur_view = view
+            self.view_seq += 1
+            return self.view_seq
+
+        def set_box(self, value: str) -> None:
+            box = self.query_one("#search", Input)
+            if box.value != value:
+                self._ignore_value = value      # Input.Changed is delivered later; recognise it by value
+                box.value = value
+
+        def clear_filter(self) -> None:
+            self.set_box("")
+
+        def show_start(self) -> None:
+            if state.recent():
+                self.show_recent()
+            else:
+                self.set_view(kind="none", title="")
+                self.set_posts([], False)
+
+        def show_recent(self) -> None:
+            self.set_view(kind="recent", title="Recently watched")
+            self.set_posts(state.recent(), False)
+
+        def open_category(self, cid: str, title: str) -> None:
+            self.set_view(kind="cat", id=cid, title=title)
+            self.clear_filter()
+            self.update_topbar()
+            self.load_posts(cid, False, self.view_seq)
+
+        def action_refresh(self) -> None:
+            if self.cur_view.get("kind") == "cat":
+                self.load_posts(self.cur_view["id"], True, self.set_view(**self.cur_view))
+            else:
+                self.load_categories()
+                self.start_index(True)
+
+        @work(thread=True, exclusive=True, group="posts")
+        def load_posts(self, cid: str, force: bool, seq: int) -> None:
+            worker = get_current_worker()
+            stale = lambda: worker.is_cancelled or seq != self.view_seq
+            try:
+                cached = cache.read(cid)
+                have_cache = False
+                if cached:
+                    have_cache = True
+                    fresh = not force and time.time() - cached[0] < CACHE_TTL
+                    self.call_from_thread(self.set_posts, cached[1], not fresh, seq)
+                    if fresh:
+                        return
+                acc: list = []
+                try:
+                    for batch in api.iter_posts(cid):
+                        if stale():
+                            return
+                        acc += batch
+                        if not have_cache:
+                            self.call_from_thread(self.set_posts, list(acc), True, seq)
+                except ApiError as e:
+                    if not stale():
+                        self.thread_toast(str(e), "error", 8)
+                        self.call_from_thread(self.set_posts, acc or (cached[1] if cached else []), False, seq)
+                    return
+                if stale():
+                    return
+                cache.write(cid, acc)
+                self.call_from_thread(self.set_posts, acc, False, seq)
+            except Exception as e:                         # never let a worker take the whole app down
+                clog(f"load_posts failed: {e!r}", "ERROR")
+                if not stale():
+                    self.thread_toast(f"Could not load this category: {e}", "error", 8)
+                    self.call_from_thread(self.set_posts, [], False, seq)
+
+        def set_posts(self, posts: list, loading: bool, seq: int | None = None, hl: dict | None = None) -> None:
+            if seq is not None and seq != self.view_seq:
+                return                                      # a newer view replaced the one this answer belongs to
+            self.hl = hl or {}
+            seen, uniq = set(), []
+            for p in posts:
+                if p.id not in seen:
+                    seen.add(p.id)
+                    uniq.append(p)
+            self.all_posts = uniq
+            self.busy = loading
+            self.render_posts()
+            self.update_topbar()
+
+        def render_posts(self) -> None:
+            t = self.query_one("#posts", DataTable)
+            q = self.query_one("#search", Input).value.strip()
+            kind = self.cur_view.get("kind")
+            # search results are ranked against the query they were fetched for, not whatever is typed now
+            rq = self.cur_view.get("q", "") if kind == "search" else q
+            if kind == "search":                                # already ranked by the index / server
+                ranked = [(p, self.hl.get(p.id, [])) for p in self.all_posts]
+            else:
+                ranked = rank_posts(self.all_posts, rq, local_filter=True)
+            total = len(ranked)
+            ranked = ranked[:self.MAX_ROWS]
+            sig = (kind, self.cur_view.get("id"), rq)
+            keep = self.current_post() if sig == self._render_sig else None   # new query/view -> cursor to the top
+            self._render_sig = sig
+            width = t.size.width or 60
+            tw = max(12, width - (2 + 4 + 8) - 8 - 2)           # title column gets what the others leave
+            t.clear(columns=True)
+            t.add_column("", key="seen", width=2)
+            t.add_column("Title", key="title", width=tw)
+            t.add_column("Year", key="year", width=4)
+            t.add_column("Quality", key="quality", width=8)
+            for p, idx in ranked:
+                n = len(state.watched(p.id))
+                t.add_row(Text("✓" if n else "", style="green"), hl_text(display_name(p), idx, ellipsis=True),
+                          Text(p.year or "", style="dim"), Text(p.quality or "", style="dim"), key=str(p.id))
+            if keep:
+                for i, (p, _) in enumerate(ranked):
+                    if p.id == keep.id:
+                        t.move_cursor(row=i)
+                        break
+            elif ranked:
+                t.move_cursor(row=0)
+            if not ranked:
+                self._previewed = None
+                self.show_empty(q, kind)
+            else:
+                self.call_after_refresh(self.sync_preview)   # the highlight event does not fire when row 0 stays row 0
+            extra = "  · loading…" if self.busy else ""
+            if kind == "search":
+                if self.busy:
+                    self.set_status(f"Searching for “{rq}”…   ·   {self.index_label()}")
+                else:
+                    n = max(self.search_total, total)
+                    self.set_status(f"{n:,} result(s) for “{rq}”   ·   {self.index_label()}")
+            else:
+                more = f"  (showing the best {self.MAX_ROWS} — keep typing)" if total > self.MAX_ROWS else ""
+                hint = "   ·   Enter on no match searches the whole library" if q and kind == "cat" else ""
+                self.set_status(f"{total} of {len(self.all_posts)} titles{more}{extra}{hint}")
+
+        def show_empty(self, q: str, kind: str) -> None:
+            if PosterImage:
+                self.query_one("#poster").add_class("hidden")
+            tx = Text()
+            if q and kind != "none":
+                tx.append("No matches.\n", style="bold")
+                tx.append("Enter searches the whole library for this text.", style="dim")
+            elif kind == "search" or q:
+                if self.busy:
+                    tx.append("Searching…\n", style="dim")
+                else:
+                    tx.append("Nothing found.\n", style="dim")
+                    if self.lib.building:
+                        tx.append(f"The library index is still being built ({len(self.lib):,} titles so far) — try again in a moment.\n",
+                                  style="dim")
+            else:
+                tx.append("ftpplay\n\n", style="bold cyan")
+                tx.append("Just start typing to search the whole library.\n\n")
+                tx.append("Tab", style="bold yellow")
+                tx.append("      browse categories\n")
+                tx.append("Ctrl+O", style="bold yellow")
+                tx.append("   continue where you left off\n")
+                tx.append("Ctrl+G", style="bold yellow")
+                tx.append("   choose where to play (Chromecast, TV, this PC)\n")
+                tx.append("F1", style="bold yellow")
+                tx.append("       all keys\n")
+            self.query_one("#preview", Static).update(tx)
+
+        # ---- search / list navigation ----
+        def check_action(self, action: str, parameters) -> bool | None:
+            if action in self.MAIN_ACTIONS and len(self.screen_stack) > 1:
+                return False                      # a popup is open: its own keys win
+            if action in self.CAST_ACTIONS:
+                return True if self.casting() else False
+            return True
+
+        def action_list_move(self, delta: int) -> None:
+            t = self.query_one("#posts", DataTable)
+            if t.row_count:
+                t.move_cursor(row=max(0, min(t.row_count - 1, t.cursor_row + delta)))
+
+        def action_list_page(self, sign: int) -> None:
+            self.action_list_move(sign * max(1, self.query_one("#posts", DataTable).size.height - 2))
+
+        def action_clear_filter(self) -> None:
+            box = self.query_one("#search", Input)
+            if not box.value:
+                return
+            self.clear_filter()
+            if self._search_timer:
+                self._search_timer.stop()
+                self._search_timer = None
+            if self.cur_view.get("kind") == "search":
+                self.show_start()
+            else:
+                self.render_posts()
+
+        @on(Input.Changed, "#search")
+        def filter_changed(self, event: Input.Changed) -> None:
+            if self._ignore_value is not None and event.value == self._ignore_value:
+                self._ignore_value = None                       # we set this value ourselves
+                return
+            self._ignore_value = None
+            q = event.value.strip()
+            kind = self.cur_view.get("kind")
+            if self._search_timer:
+                self._search_timer.stop()
+                self._search_timer = None
+            if kind == "cat":
+                self.render_posts()                             # filter inside the category as you type
+            elif len(q) >= 2:
+                def fire(q=q):
+                    self._search_timer = None
+                    if self.query_one("#search", Input).value.strip() == q:
+                        self.run_search(q)
+                self._search_timer = self.set_timer(0.12 if len(self.lib) else 0.35, fire)
+            elif not q and kind == "search":
+                self.show_start()
+            else:
+                self.render_posts()
+
+        @on(Input.Submitted, "#search")
+        def search_submitted(self, event: Input.Submitted) -> None:
+            q = event.value.strip()
+            pending = self._search_timer is not None
+            if pending:
+                self._search_timer.stop()
+                self._search_timer = None
+            kind = self.cur_view.get("kind")
+            if q and kind == "search" and (pending or self.cur_view.get("q") != q):
+                self.run_search(q)                              # results on screen belong to an older query
+                return
+            if kind == "search" and self.busy:
+                self.toast("Still searching — one moment…", timeout=2)
+                return
+            p = self.current_post()
+            if p:
+                self.open_post(p, False)
+            elif q:
+                self.run_search(q)
+
+        def run_search(self, q: str) -> None:
+            seq = self.set_view(kind="search", title=f"Search: {q}", q=q)
+            self.busy = True
+            self.update_topbar()
+            self.set_status(f"Searching for “{q}”…")
+            self.search_worker(q, seq)
+
+        @work(thread=True, exclusive=True, group="posts")
+        def search_worker(self, q: str, seq: int) -> None:
+            worker = get_current_worker()
+            stale = lambda: worker.is_cancelled or seq != self.view_seq
+            try:
+                rows = None
+                if len(self.lib):
+                    rows = self.lib.search(q, self.MAX_ROWS, stale)      # instant, whole library, typo tolerant
+                    if rows is None or stale():
+                        return
+                    self.search_total = self.lib.last_total
+                if not rows:                                             # no index yet, or a brand-new upload: ask the server
+                    try:
+                        posts = api.search(q)
+                    except ApiError:
+                        if not len(self.lib):
+                            raise
+                        posts = []
+                    if stale():
+                        return
+                    ranked = rank_posts(posts, q, local_filter=False)
+                    rows = [(p, hl_indices(q, display_name(p))) for p, _ in ranked]
+                    self.search_total = len(rows)
+            except Exception as e:                                       # ApiError or anything unexpected
+                clog(f"search {q!r} failed: {e!r}", "ERROR")
+                if not stale():
+                    self.thread_toast(f"Search failed: {e}", "error", 8)
+                    self.call_from_thread(self.set_posts, [], False, seq)
+                return
+            self.call_from_thread(self.set_posts, [p for p, _ in rows], False, seq, {p.id: h for p, h in rows})
+
+        # ---- preview ----
+        @on(DataTable.RowHighlighted, "#posts")
+        def row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+            self.sync_preview()
+
+        def sync_preview(self) -> None:
+            """Make the preview pane describe the highlighted row (and only refetch when that changed)."""
+            p = self.current_post()
+            if not p:
+                return
+            key = (p.id, len(state.watched(p.id)))
+            if key == self._previewed:
+                return
+            self._previewed = key
+            self._prev_token += 1
+            self.show_preview(p, None)
+            self.fetch_details(p, self._prev_token, self.cur_view.get("title", ""))
+
+        def show_preview(self, p: Post, det: dict | None) -> None:
+            """det=None: still loading; {}: nothing found; else the details dict."""
+            tx = Text()
+            tx.append(display_name(p) + "\n", style="bold cyan")
+            bits = [x for x in (guess_year(p), p.quality, "Series" if is_series(p) else "Movie") if x]
+            tx.append("  ·  ".join(bits) + "\n", style="dim")
+            if det and det.get("meta"):
+                tx.append(det["meta"] + "\n", style="yellow")
+            tx.append("\n")
+            if det and det.get("text"):
+                tx.append(det["text"] + "\n")
+                tx.append(f"— {det['source']}\n", style="dim italic")
+            elif det is None:
+                tx.append("Loading description…\n", style="italic dim")
+            else:
+                tx.append("No description found for this title.\n", style="italic dim")
+            tx.append("\n")
+            n = len(state.watched(p.id))
+            if n:
+                tx.append(f"✓ {n} episode(s) watched\n", style="green")
+            tx.append("Enter: play / choose episode", style="dim")
+            if self._poster_note:
+                tx.append("\n\n" + self._poster_note, style="italic dim red")
+            self.query_one("#preview", Static).update(tx)
+
+        def show_poster(self, path) -> None:
+            if not PosterImage:
+                return
+            w = self.query_one("#poster")
+            if path is None:
+                w.add_class("hidden")
+                return
+            try:
+                w.image = str(path)
+                w.remove_class("hidden")
+            except Exception as e:
+                clog(f"poster render failed: {e!r}", "WARN")
+                self._poster_note = f"poster: could not render ({type(e).__name__})"
+                w.add_class("hidden")
+
+        @work(thread=True, exclusive=True, group="syn")
+        def fetch_details(self, p: Post, token: int, hint: str) -> None:
+            time.sleep(0.25)                          # debounce fast scrolling
+            if token != self._prev_token:
+                return
+            note = ""
+            if PosterImage:
+                path = poster_file(p.image)
+                if path is None and p.image:
+                    note = "poster: could not be downloaded"
+                    clog("poster download failed: " + p.image, "WARN")
+                if token == self._prev_token:
+                    self.call_from_thread(self.show_poster, path)
+            else:
+                note = "poster: " + (poster_err or "not available") + "  (run: ftpplay doctor --fix)"
+            self._poster_note = note
+            det = details(p, hint)
+            if token != self._prev_token:
+                return
+            self.call_from_thread(self.show_preview, p, det)
+            if PosterImage and not p.image and det.get("image"):
+                path = poster_file(det["image"])
+                if token == self._prev_token:
+                    self.call_from_thread(self.show_poster, path)
+
+        # ---- open / play ----
+        @on(DataTable.RowSelected, "#posts")
+        def row_selected(self, event: DataTable.RowSelected) -> None:
+            p = self.current_post()
+            if p:
+                self.open_post(p, False)
+
+        @work(thread=True, exclusive=True, group="resolve")
+        def open_post(self, post: Post, auto_next: bool) -> None:
+            self.call_from_thread(self.set_status, f"Resolving “{post.title}”…")
+            try:
+                media = api.resolve(post)
+            except ApiError as e:
+                self.thread_toast(str(e), "error", 8)
+                self.call_from_thread(self.render_posts)
+                return
+            self.call_from_thread(self.after_resolve, post, media, auto_next)
+
+        def after_resolve(self, post: Post, media: Media, auto_next: bool) -> None:
+            self.render_posts()
+            if not media.is_series:
+                self.start_play(post, media, 0, False)
+            elif auto_next:
+                idx = state.next_index(post.id, media.episodes)
+                self.toast(f"Continuing with: {media.episodes[idx].title}")
+                self.start_play(post, media, idx, False)
+            else:
+                def done(res):
+                    if res:
+                        self.start_play(post, media, res[0], res[1])
+                    else:
+                        self.render_posts()
+                self.push_screen(EpisodeScreen(media), done)
+
+        @work(thread=True, exclusive=True, group="play")
+        def start_play(self, post: Post, media: Media, idx: int, only: bool) -> None:
+            eps = [media.episodes[idx]] if only else media.episodes[idx:]
+            state.touch(post)
+            tgt = self.dest
+            try:
+                if tgt.kind == "cast":
+                    self.call_from_thread(self.set_status, f"Connecting to {tgt.name or tgt.host}…")
+                    if self.cast_session is None or self.cast_session.target.host != tgt.host:
+                        if self.cast_session:
+                            self.cast_session.disconnect()
+                        self.cast_session = CastSession(tgt)
+                    resume = state.resume_at(post.id, eps[0].url)
+                    self.cast_session.load(eps, resume)
+                    self.cast_post, self.cast_urls = post, {e.url for e in media.episodes}
+                    self._last_url, self._last_frac = None, 0.0
+                    msg = f"Casting “{eps[0].title}”" + (f" (+{len(eps) - 1} queued)" if len(eps) > 1 else "")
+                    if resume:
+                        msg += f" — resuming at {fmt_time(resume)}"
+                    self.thread_toast(msg + ".  Ctrl+P pauses, F1 lists all keys.")
+                else:
+                    player = choose_player(cfg, args.player)
+                    if tgt.kind == "ssh":
+                        msg = play_ssh(cfg, post.title, eps, player, args.dry_run)
+                    elif tgt.kind == "adb":
+                        self.call_from_thread(self.set_status, f"Connecting to the TV over ADB ({tgt.host})…")
+                        msg = play_adb(cfg, post.title, eps, player, args.dry_run, tgt.host)
+                    else:
+                        msg = play_local(cfg, post.title, eps, player, args.dry_run, detach=True)
+                    state.mark(post.id, eps[0].url)
+                    self.thread_toast(msg)
+            except Exception as e:  # keep the UI alive whatever the player/network does
+                self.thread_toast(str(e), "error", 10)
+            self.call_from_thread(self.render_posts)
+
+        def action_continue_last(self) -> None:
+            p = state.last_post()
+            if not p:
+                self.toast("Nothing to continue yet — watch something first.", "warning")
+                return
+            self.open_post(p, True)
+
+        # ---- devices ----
+        def action_devices(self) -> None:
+            def done(t):
+                if t is None:
+                    return
+                self.dest = t
+                cfg["target"] = t.to_cfg()
+                save_config(cfg)
+                self.update_subtitle()
+                self.toast("Now playing on: " + t.label())
+            self.push_screen(DeviceScreen(self.dest), done)
+
+        # ---- cast controls (work from the main screen; hidden from the footer when not casting) ----
+        def casting(self) -> bool:
+            return bool(self.cast_session and self.cast_session.cast)
+
+        def action_logs(self) -> None:
+            self.push_screen(LogScreen())
+
+        def action_pause_toggle(self) -> None:
+            self.cast_cmd("pause" if (self.cast_info or {}).get("state") == "PLAYING" else "play")
+
+        def action_seek(self, delta: float) -> None:
+            self.cast_cmd("seek_by", float(delta))
+
+        def action_vol(self, delta: float) -> None:
+            self.cast_cmd("volume_by", float(delta))
+
+        def action_next(self) -> None:
+            self.cast_cmd("next")
+
+        def action_prev(self) -> None:
+            self.cast_cmd("prev")
+
+        def action_stop(self) -> None:
+            self.cast_cmd("stop")
+
+        def action_mute(self) -> None:
+            self.cast_cmd("mute")
+
+        @on(Click, "#now")
+        def now_clicked(self, event: Click) -> None:
+            dur = float((self.cast_info or {}).get("dur") or 0)
+            w = self.query_one("#now").size.width - 2
+            if event.y == 1 and dur > 0 and w > 0:          # click on the progress bar = seek there
+                self.cast_cmd("seek_to", dur * min(1.0, max(0.0, (event.x - 1) / w)))
+
+        def action_remote(self) -> None:
+            if not self.cast_session or not self.cast_session.cast:
+                self.toast("Nothing is being cast. Pick a device (d), then play something.", "warning")
+                return
+            self.push_screen(RemoteScreen())
+
+        @work(thread=True, group="castcmd")
+        def cast_cmd(self, name: str, *a) -> None:
+            s = self.cast_session
+            if not s or not s.cast:
+                return
+            try:
+                clog("cmd " + name + (" " + ", ".join(str(x) for x in a) if a else ""), "DEBUG")
+                getattr(s, name)(*a)
+            except Exception as e:
+                clog(f"cmd {name} failed: {e!r}", "ERROR")
+                self.thread_toast(f"Cast command failed: {e}   (press l for the cast log)", "error")
+
+        @work(thread=True, exclusive=True, group="poll")
+        def poll_cast(self) -> None:
+            s = self.cast_session
+            if not s or not s.cast:
+                return
+            try:
+                info = s.status()
+            except Exception as e:
+                info = {"error": str(e)}
+            self.call_from_thread(self.apply_status, info)
+
+        def apply_status(self, info: dict) -> None:
+            info = info or {}
+            prev = self.cast_info or {}
+            if info.get("error") and info.get("error") != prev.get("error"):
+                clog("status poll failed: " + str(info["error"]), "ERROR")
+            if info.get("state") != prev.get("state") or (info.get("url") != prev.get("url") and info.get("url")):
+                clog(f"state={info.get('state')} idle={info.get('idle')} app={info.get('app')} pos={fmt_time(info.get('pos'))}/"
+                     f"{fmt_time(info.get('dur'))} url={info.get('url')}", "WARN" if info.get("idle") == "ERROR" else "INFO")
+            self.cast_info, self.cast_info_t = info, time.time()
+            if info.get("state") == "IDLE" and info.get("idle") == "ERROR" and info.get("url") not in self._warned:
+                self._warned.add(info.get("url"))
+                self.toast("The TV could not play this file — usually an unsupported container/codec (MKV, HEVC, AC3/DTS). "
+                           "Press d and pick another player (VLC/mpv) for this title.  Press l for the cast log.", "error", 12)
+            url, pos, dur = info.get("url"), float(info.get("pos") or 0), float(info.get("dur") or 0)
+            if url and self.cast_post and url in self.cast_urls and dur > 0:
+                pid, frac, changed = self.cast_post.id, pos / dur, False
+                if self._last_url and self._last_url != url and self._last_frac >= 0.8:
+                    changed |= state.mark(pid, self._last_url, True)
+                if frac >= 0.9:
+                    changed |= state.mark(pid, url, True)
+                if time.time() - self._last_pos_save > 10:
+                    state.set_pos(pid, url, pos, dur)
+                    self._last_pos_save = time.time()
+                self._last_url, self._last_frac = url, frac
+                if changed:
+                    self.render_posts()
+            self.tick_now()
+
+        def now_playing_text(self, full: bool = False) -> Text:
+            i = self.cast_info or {}
+            if not self.cast_session or not self.cast_session.cast:
+                return Text("Not casting.", style="dim")
+            if i.get("error"):
+                return Text("Cast connection problem: " + i["error"], style="red")
+            st = i.get("state", "UNKNOWN")
+            pos = float(i.get("pos") or 0)
+            if st == "PLAYING":
+                pos += time.time() - self.cast_info_t
+            dur = float(i.get("dur") or 0)
+            pos = min(pos, dur) if dur else pos
+            title = i.get("title") or (display_name(self.cast_post) if self.cast_post else "")
+            icon = {"PLAYING": "▶", "PAUSED": "⏸", "BUFFERING": "⏳", "IDLE": "■"}.get(st, "•")
+            vol = i.get("volume")
+            volt = "" if vol is None else ("🔇 muted" if i.get("muted") else f"🔊 {int(vol * 100)}%")
+            dev = self.cast_session.target.name or self.cast_session.target.host
+            width = 48 if full else max(10, self.size.width - 2)
+            frac = min(1.0, pos / dur) if dur else 0.0
+            filled = int(width * frac)
+            bar = Text()
+            bar.append("━" * filled, style="bold cyan")
+            if filled < width:
+                bar.append("●" if dur else "─", style="bold white")
+                bar.append("─" * (width - filled - 1), style="dim")
+            head = Text()
+            head.append(f"{icon} {title}", style="bold")
+            head.append(f"   {fmt_time(pos)} / {fmt_time(dur)}" if dur else f"   {st.title()}")
+            head.append(f"   {volt}   📡 {dev}", style="dim")
+            if full:
+                return Text.assemble(("Now casting\n\n", "dim"), head, "\n", bar)
+            hint = Text("Ctrl+P pause · Ctrl+←/→ seek · Ctrl+N next · Ctrl+S stop · Ctrl+T remote · click the bar to seek", style="dim")
+            return Text.assemble(head, "\n", bar, "\n", hint)
+
+        def tick_now(self) -> None:
+            now = self.query_one("#now", Static)
+            if self.cast_session and self.cast_session.cast and self.cast_info.get("state") not in (None, "UNKNOWN") \
+                    and not (self.cast_info.get("state") == "IDLE" and not self.cast_info.get("url")):
+                now.remove_class("hidden")
+                now.update(self.now_playing_text())
+            else:
+                now.add_class("hidden")
+
+        def action_help(self) -> None:
+            self.push_screen(HelpScreen())
+
+        def on_unmount(self) -> None:
+            if self.cast_session:
+                self.cast_session.disconnect()        # playback keeps going on the TV
+
+    FtpPlay().run()
+    return 0
+
+
+# ============================================================================
+# main
+# ============================================================================
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="ftpplay", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                add_help=False)
+    p.add_argument("words", nargs="*", help="search words, a URL, or: doctor | devices")
+    p.add_argument("-h", "--help", action="store_true", help="show this help")
+    p.add_argument("-c", "--continue", dest="cont", action="store_true", help="play the next unwatched episode of the last show")
+    p.add_argument("--cast", action="store_true", help="use the saved/only Chromecast for this run")
+    p.add_argument("--device", metavar="NAME_OR_IP", help="Chromecast name or IP (implies --cast)")
+    p.add_argument("--remote", "--tv", dest="remote", action="store_true", help="send to the Android TV over SSH (Termux on the TV)")
+    p.add_argument("--adb", action="store_true", help="send to the Android TV over ADB (IP from --device, config, or the saved Chromecast)")
+    p.add_argument("--player", metavar="NAME", help="mpv | vlc | mpvex")
+    p.add_argument("--dry-run", action="store_true", help="show what would happen without playing")
+    p.add_argument("--fix", action="store_true", help="with 'doctor': install missing packages")
+    p.add_argument("--full", action="store_true", help="with 'index': rebuild the whole library index")
+    p.add_argument("--browse", "-s", "--startover", "--choose", dest="legacy", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--version", action="store_true", help="print version")
+    return p
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args, extra = parser.parse_known_args(argv)
+    if extra:
+        args.words += extra
+    if args.help:
+        print(__doc__)
+        print("Options:\n  -c, --continue        play next unwatched episode of the last show\n"
+              "      --cast            use the saved (or only) Chromecast for this run\n"
+              "      --device X        Chromecast name or IP (implies --cast)\n"
+              "      --remote, --tv    send to the Android TV over SSH\n"
+              "      --adb             send to the Android TV over ADB (add --device IP the first time)\n"
+              "      --player NAME     mpv | vlc | mpvex\n"
+              "      --dry-run         show what would happen\n"
+              "      --fix             with 'doctor': install missing packages\n")
+        return 0
+    if args.version:
+        print(f"ftpplay {VERSION}")
+        return 0
+    words = args.words
+    if words == ["doctor"]:
+        return doctor(args.fix)
+    if words == ["devices"]:
+        return devices_cmd()
+    if words == ["index"]:
+        return index_cmd(args.full)
+    if words and words[0] == "logs":
+        return logs_cmd(follow="-f" in words or "--follow" in words)
+
+    cfg = load_config()
+    state = State()
+    args.query = " ".join(words).strip()
+    is_url = bool(re.match(r"https?://", args.query))
+    target = Target.from_cfg(cfg["target"], cfg)
+    try:
+        if args.adb:
+            host = adb_host(cfg, args.device or "")
+            if not host:
+                raise RuntimeError("No TV address for ADB. Use: ftpplay --adb --device 192.168.1.50")
+            if args.device:
+                cfg["adb"]["host"] = args.device
+                save_config(cfg)
+            target = Target("adb", name=host, host=host)
+        elif args.remote:
+            if not cfg["ssh"].get("host"):
+                raise RuntimeError("SSH TV is not configured (ssh.host / ssh.user in " + str(CONFIG_FILE) +
+                                   "). Try:  ftpplay --adb --device <TV-IP>   or   ftpplay --cast")
+            target = Target("ssh", host=cfg["ssh"].get("host", ""))
+        elif args.cast or args.device:
+            bootstrap(("pychromecast",))
+            target = resolve_cast_target(cfg, args.device)
+        elif target.kind == "cast":
+            bootstrap(("pychromecast",))
+
+        if args.cont:
+            return cmd_continue(cfg, target, state, args)
+        if is_url:
+            return cmd_url(cfg, target, state, args, args.query)
+        if not sys.stdout.isatty():
+            say("The browser needs an interactive terminal. Use: ftpplay -c, ftpplay URL, ftpplay doctor.", "err")
+            return 2
+        bootstrap(("textual", "pychromecast", "textual_image", "PIL"))
+        return run_tui(cfg, state, target, args)
+    except ApiError as e:
+        say(str(e), "err")
+        return 1
+    except RuntimeError as e:
+        say(str(e), "err")
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
