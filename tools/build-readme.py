@@ -19,6 +19,12 @@ stats = {
     'FUNCS': str(len(set(re.findall(r'^\s*(?:function\s+)?([A-Za-z_][\w.-]*)\(\)\s*\{', src, re.M)))),
     'ALIASES': str(len(set(re.findall(r'^\s*alias(?:\s+-\w+)*\s+([\w.-]+)=', src, re.M)))),
 }
+# The current version must have a changelog entry, or the README silently
+# shows a version with no notes.
+if stats['VERSION'] and not re.search(r'^\*\* ' + re.escape(stats['VERSION']) + r' ·', src, re.M):
+    sys.exit(f"build-readme: {stats['VERSION']} is in #+TITLE but has no '** {stats['VERSION']} ·' changelog entry")
+changelog = re.findall(r'^\*\* (v\d+) ·', src, re.M)
+print('changelog versions:', ', '.join(changelog))
 header = open(os.path.join(here, 'readme-header.md'), encoding='utf-8').read()
 for k, v in stats.items():
     header = header.replace('{{%s}}' % k, v)

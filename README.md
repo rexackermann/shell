@@ -4,7 +4,7 @@ Neon prompt · distro/CPU-aware segments · incognito history · optional-deps t
 
 <p align="center">
   <a href="https://github.com/rexackermann/shell/actions/workflows/build.yml"><img alt="build" src="https://img.shields.io/github/actions/workflow/status/rexackermann/shell/build.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=build"></a>
-  <img alt="zsh" src="https://img.shields.io/badge/zsh-5.9%2B-89e051?style=for-the-badge&logo=gnubash&logoColor=white">
+  <img alt="zsh" src="https://img.shields.io/badge/zsh-tested%205.9-89e051?style=for-the-badge&logo=gnubash&logoColor=white">
   <img alt="zim" src="https://img.shields.io/badge/framework-Zim-ff69b4?style=for-the-badge">
   <img alt="p10k" src="https://img.shields.io/badge/prompt-Powerlevel10k-00afff?style=for-the-badge">
   <img alt="org" src="https://img.shields.io/badge/source-Org%20Babel-77aa99?style=for-the-badge&logo=gnuemacs&logoColor=white">
@@ -12,9 +12,9 @@ Neon prompt · distro/CPU-aware segments · incognito history · optional-deps t
   <img alt="last commit" src="https://img.shields.io/github/last-commit/rexackermann/shell?style=for-the-badge">
 </p>
 
-<p align="center"><code>v28</code> · 5,016 lines · 85 code blocks · 120 functions · 90 aliases</p>
+<p align="center"><code>v31</code> · 5,457 lines · 85 code blocks · 126 functions · 90 aliases</p>
 
-> GitHub's Org renderer is down at the moment, so this README is **generated from
+> GitHub does not render Org files directly, so this README is **generated from
 > [`zshrc.org`](zshrc.org)** by CI on every push. The sections below are that file, collapsed.
 
 ## ⚡ Install
@@ -24,7 +24,8 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/rexackermann/shell/main/
 ```
 
 Clones to `~/.config/zsh` and links `~/.zshenv`, `~/.profile` and `~/.p10k.zsh`.
-Zim and Powerlevel10k install themselves on first start.
+`setup.sh` installs zim and runs zim's installer against the repo's `zimrc`, which pulls in
+Powerlevel10k. Start a new shell with `exec zsh` afterwards.
 
 ## 🧭 How it fits together
 
@@ -53,7 +54,7 @@ Click a section to expand it.
 
 ### User ~/.zshenv
 
-This tiny bootstrap must exist before any global interactive \`zshrc\` can run. On Termux, Debian-like systems, and other distributions that initialize completion globally, it asks the global startup code to leave completion to this configuration. Completion itself is initialized explicitly later, after the completion function path has been assembled. The main Zsh configuration remains under \`\$ZDOTDIR\`.
+This tiny bootstrap must exist before any global interactive `zshrc` can run. On Termux, Debian-like systems, and other distributions that initialize completion globally, it asks the global startup code to leave completion to this configuration. Completion itself is initialized explicitly later, after the completion function path has been assembled. The main Zsh configuration remains under `$ZDOTDIR`.
 
 ``` shell
 
@@ -73,7 +74,7 @@ fi
 
 ### \$ZDOTDIR/.zshenv
 
-The XDG-local copy is intentionally tiny: this is the file Zsh reads directly when \`ZDOTDIR=\$HOME/.config/zsh\` is already exported by the launcher.
+The XDG-local copy is intentionally tiny: this is the file Zsh reads directly when `ZDOTDIR=$HOME/.config/zsh` is already exported by the launcher.
 
 ``` shell
 
@@ -89,7 +90,7 @@ export skip_global_compinit
 
 ### ~/.profile
 
-Login-shell environment (XDG layout, toolchain homes, PATH additions). Generated from this file to \`~/.config/zsh/.profile\` and symlinked to \`~/.profile\` by \`setup.sh\`. \`GNUPGHOME\` deliberately lives under \`\$XDG<sub>DATAHOME</sub>\`, outside this repository.
+Login-shell environment (XDG layout, toolchain homes, PATH additions). Generated from this file to `~/.config/zsh/.profile` and symlinked to `~/.profile` by `setup.sh`. `GNUPGHOME` deliberately lives under `$XDG_DATA_HOME`, outside this repository.
 
 ``` shell
 
@@ -209,7 +210,8 @@ NVM                             legacy Node manager       loaded only if nvm.sh 
 RVM                             legacy Ruby manager       loaded only if rvm script exists
 zoxide                         directory jumper          ordinary cd
 exa/eza                        rich ls                   system ls
-bat                             rich cat/pager            system cat / less
+bat                             syntax-aware text view     system cat (no pager)
+file / libmagic                 content type detection     signature checks + NUL-free text heuristic
 fzf                             fuzzy selector            Zsh select / direct editor fallback
 delta                           Git pager                 Git default pager
 Difftastic                      structural diff           regular git diff
@@ -287,6 +289,9 @@ export ZO_DATA_DIR="$XDG_DATA_HOME/zoxide"
 
 export ZIM_HOME="${ZIM_HOME:-$XDG_DATA_HOME/zim}"
 export ZIM_CONFIG_FILE="${ZIM_CONFIG_FILE:-$ZDOTDIR/zimrc}"
+
+# Inside kitty, use kitty's own TERM value (xterm-kitty). Other terminals keep theirs.
+[[ -n ${KITTY_WINDOW_ID:-} ]] && export TERM=xterm-kitty
 
 # Canonical history location: keep the original XDG config path exactly.
 export HISTFILE="$XDG_CONFIG_HOME/zsh/history"
@@ -571,6 +576,10 @@ if (( $+commands[kubectl] )); then
   (( $+functions[compdef] )) && compdef k=kubectl 2>/dev/null || true
 fi
 
+# Atuin installs to ~/.atuin/bin. Put it on PATH before the command check below,
+# or the integration silently never loads.
+[[ -d $HOME/.atuin/bin ]] && path=("$HOME/.atuin/bin" $path)
+
 # Atuin — structured searchable command history.
 if (( $+commands[atuin] )); then
   export ATUIN_NOBIND="${ATUIN_NOBIND:-true}"
@@ -791,7 +800,7 @@ fi
 
 #!/usr/bin/env zsh
 
-# Rex Shell 2026 v28 — Powerlevel10k
+# Rex Shell 2026 v31 — Powerlevel10k
 #
 # Three-line layout, intentionally information-dense but not noisy:
 #   1. identity + non-project session state / network identity
@@ -1937,10 +1946,10 @@ The completion stack is intentionally layered rather than tied to one framework:
 
 1.  Zsh native completion remains the foundation and preserves rich contextual behavior already present on the system.
 2.  fzf-tab replaces the old selection menu with an interactive fuzzy UI and previews.
-3.  Carapace supplies maintained cross-shell completion specs for a large set of modern CLIs. Its Zsh integration is sourced only after \`compinit\`, so its \`compdef\` registrations are deterministic rather than racing startup.
-4.  \`<sub>rexhelpcomplete</sub>\` is a last-resort adaptive completer for commands without a native/Carapace spec. It asks the current command or subcommand for \`–help\` (then \`-h\`) and extracts options plus subcommands from the output.
+3.  Carapace supplies maintained cross-shell completion specs for a large set of modern CLIs. Its Zsh integration is sourced only after `compinit`, so its `compdef` registrations are deterministic rather than racing startup.
+4.  `_rex_help_complete` is a last-resort adaptive completer for commands without a native/Carapace spec. It asks the current command or subcommand for `--help` (then `-h`) and extracts options plus subcommands from the output.
 
-This gives commands such as \`adb\`, \`fastboot\`, \`avdmanager\`, \`sdkmanager\`, \`git\`, \`kubectl\`, \`docker\`, \`gh\`, \`cargo\`, \`npm\`, and many others a richer path when Carapace is installed, while unknown/local tools can still expose useful flag completion from their own help text.
+This gives commands such as `adb`, `fastboot`, `avdmanager`, `sdkmanager`, `git`, `kubectl`, `docker`, `gh`, `cargo`, `npm`, and many others a richer path when Carapace is installed, while unknown/local tools can still expose useful flag completion from their own help text.
 
 ``` shell
 
@@ -2172,7 +2181,7 @@ fi
 
 #### Exa / eza
 
-Zim's \`exa\` module handles eza/exa defaults. Keep the historical \`lc\` alias for compatibility, but prefer the modern eza binary when it exists.
+Zim's `exa` module handles eza/exa defaults. Keep the historical `lc` alias for compatibility, but prefer the modern eza binary when it exists.
 
 ``` shell
 
@@ -2186,7 +2195,7 @@ fi
 
 #### Runtime manager migration / NVM compatibility
 
-Mise is the primary Node/runtime manager. NVM remains available on demand for legacy projects, but it is never sourced during normal shell startup when mise is present. Existing NVM-installed Node versions can be imported into mise with \`mise sync node –nvm\` when desired.
+Mise is the primary Node/runtime manager. NVM remains available on demand for legacy projects, but it is never sourced during normal shell startup when mise is present. Existing NVM-installed Node versions can be imported into mise with `mise sync node --nvm` when desired.
 
 ``` shell
 
@@ -2825,7 +2834,7 @@ c() {
 
 - Usage
 
-center<sub>text</sub> "Something I want to print" "~" center<sub>text</sub> "Something I want to print" "=" 6))" "\$padding"
+center_text "Something I want to print" "~" center_text "Something I want to print" "=" 6))" "\$padding"
 
 ``` shell
 
@@ -3032,24 +3041,31 @@ nvidia() {
 
 ### File permissions
 
-``` bash
+``` zsh
 
-# Interactive execute-permission gate. This is a ZLE accept-line wrapper rather
-# than a preexec hook, because preexec cannot reliably stop a command that is
-# already about to execute.
+# Interactive execute-permission prompt. Runs before ZLE submits the command.
+# Handles ./script, relative/absolute paths, and scripts found through PATH.
 _rex_accept_line_with_permission() {
   emulate -L zsh
-  if [[ $BUFFER == ./* ]]; then
+  if [[ -o interactive && -n $BUFFER ]]; then
     local -a words
     words=( ${(z)BUFFER} )
-    local cmd=${words[1]-}
-    if [[ -n $cmd && -e ${cmd#./} && ! -x ${cmd#./} ]]; then
-      print -rn -- "${cmd#./} is not executable. Make it executable? [y/N] "
+    local cmd=${words[1]-} target=''
+    # Avoid rewriting compound command lines or shell builtins; only gate a
+    # simple first command that resolves to an existing non-executable file.
+    if [[ $cmd == ./* || $cmd == /* || $cmd == */* ]]; then
+      target=$cmd
+    elif [[ -n $cmd ]]; then
+      target=$(whence -p -- "$cmd" 2>/dev/null) || target=''
+    fi
+
+    if [[ -n $target && -f $target && ! -x $target ]]; then
+      print -rn -- "$target is not executable. Make it executable? [y/N] "
       local answer
       read -rk1 answer
       print
       if [[ ${answer:l} == y ]]; then
-        chmod +x -- "${cmd#./}" || return 1
+        command chmod +x -- "$target" || return 1
       else
         print -r -- 'Command not submitted.'
         return 0
@@ -3061,6 +3077,7 @@ _rex_accept_line_with_permission() {
 if [[ -o interactive ]] && (( $+widgets[accept-line] )); then
   zle -N accept-line _rex_accept_line_with_permission
 fi
+
 ```
 
 ### unixtime
@@ -3290,7 +3307,22 @@ Extracts any archive(s) (if unp isn't installed)
 ``` shell
 
 org-tangle-from-zsh() {
-  emacs --batch -l org --eval "(org-babel-tangle-file \"$1\")"
+  emulate -L zsh
+  local file=${1:-"$HOME/.config/zsh/zshrc.org"}
+  [[ -f $file ]] || {
+    print -u2 -- "org-tangle-from-zsh: Org source not found: $file"
+    print -u2 -- "usage: org-tangle-from-zsh [FILE.org]"
+    return 2
+  }
+  (( $+commands[emacs] )) || {
+    print -u2 -- 'org-tangle-from-zsh: emacs not found'
+    return 127
+  }
+
+  # Use Emacs Lisp's %S printer via an environment variable to safely quote
+  # paths containing spaces, quotes, or backslashes.
+  ORG_TANGLE_FILE=$file command emacs --batch -l org --eval \
+    '(org-babel-tangle-file (getenv "ORG_TANGLE_FILE"))'
 }
 
 ```
@@ -3632,7 +3664,7 @@ ccr() {
 
 To make it work Copy it to the desired directory Give permission : chmod +x folder-encryption-close.sh Run Script : ./folder-encryption-close.sh
 
-Safe by default: source files are NOT deleted. The command writes an encrypted archive and creates a local \`open\` helper for decryption.
+Safe by default: source files are NOT deleted. The command writes an encrypted archive and creates a local `open` helper for decryption.
 
 To get the files back run the open script : ./open
 
@@ -4033,52 +4065,262 @@ export SUDO_EDITOR="$REX_EDITOR"
 
     ``` shell
 
-    # Enhanced cat that always retains a `command cat` escape hatch.
+    # Content-aware cat:
+    # - Identify files from bytes + libmagic + optional image decoders, not suffixes.
+    # - Never dump unknown binary data to an interactive terminal.
+    # - Prefer real terminal graphics; Chafa handles Kitty/iTerm2/Sixel detection.
+    # - Preserve native cat semantics for options, stdin, pipes and redirections.
+    # - Never open a pager.
+
+    _rex_cat_detect_mime() {
+      emulate -L zsh
+      local target=$1 signature mime identified
+
+      # Check signatures first. This works even without `file`, and ignores a
+      # missing, misleading, or completely unrelated filename extension.
+      if (( $+commands[od] )); then
+        signature=$(command od -An -tx1 -N48 -- "$target" 2>/dev/null)
+        signature=${signature//[[:space:]]/}
+        case "$signature" in
+          89504e470d0a1a0a*)                         print -r -- 'image/png'; return 0 ;;
+          ffd8ff*)                                   print -r -- 'image/jpeg'; return 0 ;;
+          474946383761*|474946383961*)               print -r -- 'image/gif'; return 0 ;;
+          52494646????????57454250*)                 print -r -- 'image/webp'; return 0 ;;
+          424d*)                                     print -r -- 'image/bmp'; return 0 ;;
+          49492a00*|4d4d002a*|49492b00*|4d4d002b*)   print -r -- 'image/tiff'; return 0 ;;
+          00000100*)                                 print -r -- 'image/x-icon'; return 0 ;;
+          0000000c6a5020200d0a870a*)                 print -r -- 'image/jp2'; return 0 ;;
+          716f6966*)                                 print -r -- 'image/qoi'; return 0 ;;
+          ff0a*)                                     print -r -- 'image/jxl'; return 0 ;;
+          0000000c4a584c200d0a870a*)                 print -r -- 'image/jxl'; return 0 ;;
+          ????????6674797061766966*|????????6674797061766973*) print -r -- 'image/avif'; return 0 ;;
+          ????????6674797068656963*|????????6674797068656978*|????????6674797068657663*|????????6674797068657678*|????????667479706d696631*|????????667479706d736631*) print -r -- 'image/heif'; return 0 ;;
+          38425053*)                                 print -r -- 'image/vnd.adobe.photoshop'; return 0 ;;
+          762f3101*)                                 print -r -- 'image/exr'; return 0 ;;
+          44445320*)                                 print -r -- 'image/vnd-ms.dds'; return 0 ;;
+          ab4b5458203131bb0d0a1a0a*|ab4b5458203230bb0d0a1a0a*) print -r -- 'image/ktx'; return 0 ;;
+          5031*|5032*|5033*|5034*|5035*|5036*)       print -r -- 'image/x-portable-anymap'; return 0 ;;
+          255044462d*)                               print -r -- 'application/pdf'; return 0 ;;
+          1f8b*)                                     print -r -- 'application/gzip'; return 0 ;;
+        esac
+      fi
+
+      # SVG is textual XML, so detect the root element rather than relying on .svg.
+      if (( $+commands[grep] )) && command grep -Eiq '<svg([[:space:]>]|$)' -- "$target" 2>/dev/null; then
+        print -r -- 'image/svg+xml'
+        return 0
+      fi
+
+      # libmagic covers a much larger range of image, document and source formats.
+      if (( $+commands[file] )); then
+        mime=$(command file -L --brief --mime-type -- "$target" 2>/dev/null) || mime=
+      fi
+
+      # If libmagic calls it generic data, ask an installed image decoder as well.
+      # ImageMagick recognizes formats such as HEIC/JXL/EXR/PSD when its delegates
+      # are installed, even when the extension is absent or wrong.
+      if [[ -z $mime || $mime == application/octet-stream || $mime == application/x-empty || $mime == application/x-unknown ]]; then
+        if (( $+commands[magick] )); then
+          identified=$(command magick identify -quiet -ping -format '%m' -- "$target" 2>/dev/null) || identified=
+        elif (( $+commands[identify] )); then
+          identified=$(command identify -quiet -ping -format '%m' -- "$target" 2>/dev/null) || identified=
+        fi
+        identified=${identified%%$'\n'*}
+        [[ -n $identified ]] && mime="image/${identified:l}"
+      fi
+
+      # Only promote generic data to text after checking that it is actually
+      # text-like. Otherwise the caller will take the safe binary path below.
+      if [[ -z $mime || $mime == application/octet-stream || $mime == application/x-empty || $mime == application/x-unknown ]]; then
+        if [[ ! -s $target ]] || { (( $+commands[grep] )) && command grep -Iq . -- "$target" 2>/dev/null; }; then
+          mime='text/plain'
+        fi
+      fi
+
+      print -r -- "${mime:-application/octet-stream}"
+    }
+
+    _rex_cat_try_kitty() {
+      emulate -L zsh
+      local target=$1
+      local -a kitty_cmd
+
+      if (( $+commands[kitty] )); then
+        kitty_cmd=(kitty +kitten icat)
+      elif (( $+commands[kitten] )); then
+        kitty_cmd=(kitten icat)
+      else
+        return 1
+      fi
+
+      # icat communicates with the controlling TTY. Probe first; an installed
+      # executable does not prove that the current terminal/multiplexer supports it.
+      command "${kitty_cmd[@]}" --detect-support --detection-timeout=1 >/dev/null 2>&1 || return 1
+      command "${kitty_cmd[@]}" --stdin=no --fit=width -- "$target"
+    }
+
+    _rex_cat_image() {
+      emulate -L zsh
+      local target=$1 description
+
+      [[ -t 1 && ${TERM:-dumb} != dumb ]] || {
+        print -u2 -- "cat: image detected; refusing to write binary image data to a non-terminal: $target"
+        return 0
+      }
+
+      # kitty's live protocol probe avoids relying on TERM strings or the presence
+      # of the kitty executable alone. icat supports Kitty-compatible terminals.
+      _rex_cat_try_kitty "$target" && return 0
+
+      # Chafa automatically chooses Kitty, iTerm2 or Sixel when supported, with
+      # symbol output as the portable fallback. Its default passthrough policy also
+      # handles supported tmux sessions; plain args preserve older Chafa versions.
+      if (( $+commands[chafa] )); then
+        command chafa -- "$target" && return 0
+      fi
+
+      if (( $+commands[viu] )); then
+        command viu -1 -t -- "$target" && return 0
+      fi
+
+      if (( $+commands[img2txt] )); then
+        command img2txt -f utf8 -W "${COLUMNS:-80}" -- "$target" && return 0
+      fi
+
+      description=$(command file -L --brief -- "$target" 2>/dev/null) || description=
+      print -u2 -- "cat: image detected, but no usable terminal image renderer is installed: $target"
+      [[ -n $description ]] && print -u2 -- "  $description"
+      print -u2 -- '  Install chafa or kitty/kitten (and run shell-doctor --cat).'
+      return 0
+    }
+
+    _rex_cat_binary() {
+      emulate -L zsh
+      local target=$1 mime=$2 description
+
+      # Some niche image formats have weak/unknown libmagic signatures. Chafa is
+      # a decoder, not a byte dumper: it either renders a supported image or fails.
+      if [[ -t 1 ]] && (( $+commands[chafa] )); then
+        command chafa -- "$target" 2>/dev/null && return 0
+      fi
+      if [[ -t 1 ]]; then
+        _rex_cat_try_kitty "$target" 2>/dev/null && return 0
+      fi
+
+      description=$(command file -L --brief -- "$target" 2>/dev/null) || description=
+      print -u2 -- "cat: refusing to dump binary data to the terminal: $target ($mime)"
+      [[ -n $description ]] && print -u2 -- "  Detected: $description"
+      print -u2 -- '  Inspect safely with: file, xxd, or od. If this is an image, try chafa or ImageMagick.'
+      return 0
+    }
+
+    _rex_cat_text() {
+      emulate -L zsh
+      local target=$1 mime=$2 language=
+
+      # MIME-based language hints rescue source files with missing or incorrect
+      # extensions. For everything else, bat retains its filename/first-line map.
+      case "$mime" in
+        text/x-shellscript|application/x-shellscript|text/x-sh) language=bash ;;
+        text/x-python|application/x-python)                     language=python ;;
+        text/x-perl)                                            language=perl ;;
+        text/x-ruby)                                            language=ruby ;;
+        text/x-lua)                                             language=lua ;;
+        text/html)                                              language=html ;;
+        application/json|text/json)                             language=json ;;
+        application/javascript|text/javascript)                language=javascript ;;
+        application/xml|text/xml)                               language=xml ;;
+        text/x-yaml|application/yaml|text/yaml)                 language=yaml ;;
+        text/x-toml|application/toml)                           language=toml ;;
+        text/x-makefile)                                        language=make ;;
+        text/x-c)                                               language=c ;;
+        text/x-c++|text/x-c++src)                               language=cpp ;;
+        text/x-java)                                            language=java ;;
+        text/x-php)                                             language=php ;;
+        text/x-rust)                                            language=rust ;;
+        text/x-go)                                              language=go ;;
+      esac
+
+      if (( $+commands[bat] )); then
+        if [[ -n $language ]]; then
+          command bat --style=plain --paging=never --language="$language" -- "$target"
+        else
+          command bat --style=plain --paging=never -- "$target"
+        fi
+      else
+        command cat -- "$target"
+      fi
+    }
+
     cat() {
       emulate -L zsh
 
-      # Machine-readable callers always receive the exact output of real cat.
-      if [[ ! -t 1 ]]; then
-        command cat "$@"
-        return $?
-      fi
-
+      # Preserve native cat semantics for stdin, pipes, redirections and flags.
       (( $# )) || { command cat; return $?; }
+      [[ -t 1 ]] || { command cat "$@"; return $?; }
 
-      local -a text_files
       local arg mime
-      local had_output=0
-
+      local -a cat_args
+      local after_double_dash=0
       for arg in "$@"; do
-        [[ -f $arg ]] || { text_files+=( "$arg" ); continue; }
-        mime=$(command file --brief --mime-type -- "$arg" 2>/dev/null) || mime=
-        if [[ $mime == image/* ]]; then
-          if (( $+commands[chafa] )); then
-            command chafa --format=symbols --colors=full -- "$arg"
-          elif (( $+commands[viu] )); then
-            command viu -1 -t -- "$arg"
-          elif (( $+commands[img2txt] )); then
-            command img2txt -f utf8 -W "${COLUMNS:-80}" -- "$arg"
-          else
-            command cat -- "$arg"
-          fi
-          had_output=1
-        else
-          text_files+=( "$arg" )
+        if (( ! after_double_dash )) && [[ "$arg" == '--' ]]; then
+          after_double_dash=1
+          continue
         fi
+        if (( ! after_double_dash )) && [[ "$arg" == -* ]]; then
+          command cat "$@"
+          return $?
+        fi
+        cat_args+=("$arg")
       done
+      (( ${#cat_args} )) || { command cat; return $?; }
 
-      if ((${#text_files[@]})); then
-        if (( $+commands[bat] )); then
-          command bat --style=plain --paging=never -- "${text_files[@]}"
-        else
-          command cat -- "${text_files[@]}"
-        fi
-        had_output=1
-      fi
+      # Process in argument order. Never send an unknown binary file to bat/cat.
+      for arg in "${cat_args[@]}"; do
+        [[ "$arg" == '-' ]] && { command cat "$@"; return $?; }
+        [[ -f "$arg" && -r "$arg" ]] || {
+          command cat -- "$arg" || return $?
+          continue
+        }
 
-      (( had_output )) || command cat "$@"
+        mime=$(_rex_cat_detect_mime "$arg")
+        case "$mime" in
+          image/*)
+            _rex_cat_image "$arg"
+            ;;
+          application/pdf)
+            if (( $+commands[pdftotext] )); then
+              command pdftotext -layout "$arg" - | {
+                if (( $+commands[bat] )); then
+                  command bat --style=plain --paging=never --language=log
+                else
+                  command cat
+                fi
+              }
+            else
+              print -u2 -- "cat: PDF detected, but pdftotext is missing: $arg"
+              command file -L --brief -- "$arg" 2>/dev/null >&2 || true
+            fi
+            ;;
+          application/octet-stream|application/x-executable|application/x-sharedlib|application/x-object|application/x-dosexec|application/x-elf|application/x-mach-binary)
+            _rex_cat_binary "$arg" "$mime"
+            ;;
+          application/*)
+            # Some libmagic databases return application/* for plain-text formats.
+            # Confirm text before rendering; binary data takes the safe path.
+            if [[ ! -s $arg ]] || { (( $+commands[grep] )) && command grep -Iq . -- "$arg" 2>/dev/null; }; then
+              _rex_cat_text "$arg" "$mime"
+            else
+              _rex_cat_binary "$arg" "$mime"
+            fi
+            ;;
+          *)
+            _rex_cat_text "$arg" "$mime"
+            ;;
+        esac
+      done
     }
+
     ```
 
 2.  batman/man
@@ -4229,6 +4471,7 @@ fi
 
 ``` shell
 
+# Keep bcat available even when bat is not installed; bat is an optional renderer.
 if (( $+commands[bat] )) && (( $+commands[lsblk] )); then
   lsblk() {
     if [[ -t 1 ]]; then
@@ -4237,33 +4480,60 @@ if (( $+commands[bat] )) && (( $+commands[lsblk] )); then
       command lsblk "$@"
     fi
   }
-
-  bcat() {
-    emulate -L zsh
-    local name=${1-}
-    [[ -n $name ]] || { print -u2 -- 'usage: bcat COMMAND'; return 2; }
-
-    if (( $+functions[$name] )); then
-      functions "$name" | command bat -pl zsh
-      print
-      return 0
-    fi
-
-    if (( $+aliases[$name] )); then
-      alias "$name" | command bat -pl sh
-      print
-      return 0
-    fi
-
-    local path
-    path=$(whence -p -- "$name" 2>/dev/null) || path=
-    [[ -n $path && -f $path ]] && command bat -p -- "$path" || {
-      print -u2 -- "bcat: source not found: $name"
-      return 1
-    }
-  }
-  (( $+functions[compdef] )) && compdef bcat=which
 fi
+
+# Binary-cat: show the source that a command name resolves to, without a pager.
+# Resolution order: shell function, alias, explicit file, then PATH executable.
+bcat() {
+  emulate -L zsh
+  local name=${1-} resolved
+
+  [[ -n $name ]] || {
+    print -u2 -- 'usage: bcat COMMAND|FILE'
+    return 2
+  }
+
+  # A function is source in the current shell, so show its definition.
+  if (( $+functions[$name] )); then
+    if (( $+commands[bat] )); then
+      functions "$name" | command bat --paging=never -p --language=zsh
+    else
+      functions "$name" | command cat
+    fi
+    return 0
+  fi
+
+  # Aliases are expanded by the shell before command execution.
+  if (( $+aliases[$name] )); then
+    if (( $+commands[bat] )); then
+      alias "$name" | command bat --paging=never -p --language=sh
+    else
+      alias "$name" | command cat
+    fi
+    return 0
+  fi
+
+  # Accept explicit relative/absolute paths before searching PATH.
+  if [[ -f "$name" ]]; then
+    resolved="$name"
+  else
+    resolved=$(builtin whence -p "$name" 2>/dev/null) || resolved=
+  fi
+
+  if [[ -n $resolved && -f $resolved && -r $resolved ]]; then
+    if (( $+commands[bat] )); then
+      command bat --paging=never -p -- "$resolved"
+    else
+      command cat -- "$resolved"
+    fi
+    return 0
+  fi
+
+  print -u2 -- "bcat: source not found: $name"
+  return 1
+}
+(( $+functions[compdef] )) && compdef bcat=which
+
 ```
 
 ### qr
@@ -4476,7 +4746,7 @@ loop() {
 
 ### Restored personal aliases & helpers
 
-Carried over unchanged from the previous generation. (\`mpv=xdg-open\`, the generic \`command\` alias and the Oh My Zsh helpers stay retired; see Migration notes.)
+Carried over unchanged from the previous generation. (`mpv=xdg-open`, the generic `command` alias and the Oh My Zsh helpers stay retired; see Migration notes.)
 
 ``` shell
 
@@ -4538,7 +4808,7 @@ fi
 
 ### SSH agent
 
-Zim's \`ssh\` module owns ssh-agent discovery/loading.
+Zim's `ssh` module owns ssh-agent discovery/loading.
 
 ``` shell
 
@@ -4779,7 +5049,7 @@ fi
 
 ### Completion keybindings
 
-The old zsh-autocomplete integration is replaced by native Zsh completion + fzf-tab + Carapace + an adaptive \`–help\` fallback. The familiar Tab/Shift-Tab menu behavior is retained, with richer fuzzy previews.
+The old zsh-autocomplete integration is replaced by native Zsh completion + fzf-tab + Carapace + an adaptive `--help` fallback. The familiar Tab/Shift-Tab menu behavior is retained, with richer fuzzy previews.
 
 ``` shell
 
@@ -4816,7 +5086,7 @@ zstyle ':completion:*' list-colors "${(s.:.)LS_COLORS}" 'ma=7;1'
 
 ### Completion doctor compatibility alias
 
-The full completion doctor now lives beside the Smart completion engine. Keep the historical \`comp-doctor\` command as a compatibility wrapper without reinitializing compinit from the maintenance section.
+The full completion doctor now lives beside the Smart completion engine. Keep the historical `comp-doctor` command as a compatibility wrapper without reinitializing compinit from the maintenance section.
 
 ``` shell
 
@@ -4828,69 +5098,204 @@ comp-doctor() {
 
 ### Shell doctor
 
-The old final block rewrote the generated file in-place and could damage the Org-produced source/output boundary. Maintenance is now non-destructive.
+The doctor is read-only. It reports dependency availability, feature fallbacks, terminal image-protocol detection, and syntax checks. Missing optional tools are warnings, not failures; native fallbacks remain usable.
 
-``` bash
+``` shell
+
+_rex_shell_doctor_dep() {
+  emulate -L zsh
+  local dep=$1 purpose=$2
+  if (( $+commands[$dep] )); then
+    print -r -- "  [OK]      ${(l:12:)dep} ${commands[$dep]} — $purpose"
+  else
+    print -r -- "  [missing] ${(l:12:)dep} — $purpose"
+  fi
+}
 
 shell-doctor() {
   emulate -L zsh
-  local rc=0
-  local file
+  local mode=${1:---all} rc=0
+  local -a general_deps files kitty_cmd
 
-  print -r -- 'Rex Shell 2026 — doctor'
-  print -r -- '────────────────────────────────'
+  case "$mode" in
+    --help|-h)
+      print -r -- 'Usage: shell-doctor [--all|--deps|--cat|--probe]'
+      print -r -- '  --all    Dependency report + syntax/completion checks (default)'
+      print -r -- '  --deps   Dependency report for the shell and optional tool stack'
+      print -r -- '  --cat    Dependencies used by content-aware cat and image previews'
+      print -r -- '  --probe  --cat plus a live Kitty graphics-protocol probe'
+      return 0
+      ;;
+    --all|--deps|--cat|--probe) ;;
+    *)
+      print -u2 -r -- "shell-doctor: unknown option: $mode"
+      print -u2 -r -- 'Run: shell-doctor --help'
+      return 2
+      ;;
+  esac
 
-  if [[ -r "$ZIM_HOME/zimfw.zsh" ]]; then
-    print -r -- "Zim: OK ($ZIM_HOME)"
-  else
-    print -r -- 'Zim: MISSING'
-    rc=1
+  print -r -- 'Rex Shell 2026 — dependency doctor v31'
+  print -r -- '─────────────────────────────────────────'
+
+  if [[ $mode == --all || $mode == --deps ]]; then
+    print
+    print -r -- 'Core runtime / utilities'
+    _rex_shell_doctor_dep zsh 'shell runtime (required)'
+    _rex_shell_doctor_dep awk 'text/data processing used by helpers'
+    _rex_shell_doctor_dep sed 'text processing used by helpers'
+    _rex_shell_doctor_dep grep 'text and binary-content heuristics'
+    _rex_shell_doctor_dep od 'magic-byte signature detection'
+    _rex_shell_doctor_dep file 'libmagic MIME detection; strongly recommended'
+
+    print
+    print -r -- 'Interactive shell tools (all optional)'
+    general_deps=(git fzf fd rg eza mise zoxide atuin delta difft fastfetch curl)
+    for dep in "${general_deps[@]}"; do
+      _rex_shell_doctor_dep "$dep" 'optional integration; native fallback remains'
+    done
   fi
 
-  if (( $+functions[p10k] )); then
-    print -r -- 'Powerlevel10k: OK'
-  elif [[ -r "$HOME/.p10k.zsh" ]]; then
-    print -r -- 'Powerlevel10k: config present; restart shell to load it'
-  else
-    print -r -- 'Powerlevel10k: missing'
-    rc=1
-  fi
+  if [[ $mode == --all || $mode == --deps || $mode == --cat || $mode == --probe ]]; then
+    print
+    print -r -- 'Content-aware cat / file preview'
+    _rex_shell_doctor_dep bat 'syntax-highlighted text; falls back to cat'
+    _rex_shell_doctor_dep chafa 'multi-format terminal images; auto Kitty/iTerm2/Sixel/symbols'
+    _rex_shell_doctor_dep kitty 'Kitty icat client; protocol is probed at runtime'
+    _rex_shell_doctor_dep kitten 'standalone Kitty icat client alternative'
+    _rex_shell_doctor_dep magick 'ImageMagick format identification / decoding'
+    _rex_shell_doctor_dep identify 'ImageMagick 6 identification alternative'
+    _rex_shell_doctor_dep file 'MIME and magic database detection'
+    _rex_shell_doctor_dep pdftotext 'PDF text extraction'
+    _rex_shell_doctor_dep viu 'fallback terminal image renderer'
+    _rex_shell_doctor_dep img2txt 'fallback text-art image renderer'
+    _rex_shell_doctor_dep xxd 'safe binary inspection helper'
 
-  local dep
-  for dep in git fzf eza bat rg fd mise zoxide atuin delta difft fastfetch chafa; do
-    if (( $+commands[$dep] )); then
-      print -r -- "${dep}: OK"
+    if (( $+commands[chafa] || $+commands[kitty] || $+commands[kitten] || $+commands[viu] || $+commands[img2txt] )); then
+      print -r -- '  [OK]       At least one image-rendering backend is installed.'
     else
-      print -r -- "${dep}: not installed"
+      print -r -- '  [warning]  No image renderer found; images will be identified but not displayed.'
     fi
-  done
 
-  if (( $+commands[zsh] )); then
-    for file in \
-      "$ZDOTDIR/.zshenv" \
-      "$ZDOTDIR/.zshrc" \
-      "$ZIM_CONFIG_FILE" \
-      "$HOME/.p10k.zsh"
-    do
-      if [[ -r $file ]]; then
-        if command zsh -n -- "$file"; then
-          print -r -- "zsh -n: OK       $file"
+    if (( $+commands[bat] )); then
+      print -r -- '  [OK]       Rich text preview is available; paging is disabled.'
+    else
+      print -r -- '  [fallback] Plain cat will display confirmed text files.'
+    fi
+  fi
+
+  if [[ $mode == --probe ]]; then
+    print
+    print -r -- 'Live terminal graphics probe'
+    if [[ ! -t 0 || ! -t 1 ]]; then
+      print -r -- '  [skipped]  Run shell-doctor --probe directly in an interactive terminal.'
+    else
+      if (( $+commands[kitty] )); then
+        kitty_cmd=(kitty +kitten icat)
+      elif (( $+commands[kitten] )); then
+        kitty_cmd=(kitten icat)
+      else
+        kitty_cmd=()
+      fi
+
+      if (( ${#kitty_cmd} )); then
+        if command "${kitty_cmd[@]}" --detect-support --detection-timeout=1 >/dev/null 2>&1; then
+          print -r -- '  [OK]       Kitty graphics protocol answered the live probe.'
         else
-          print -r -- "zsh -n: FAILED   $file"
-          rc=1
+          print -r -- '  [not detected] Kitty protocol probe failed in this terminal/session.'
+          print -r -- '               Check terminal support and tmux/screen passthrough.'
         fi
       else
-        print -r -- "missing:          $file"
+        print -r -- '  [unavailable] No kitty/kitten executable is available for direct probing.'
       fi
-    done
-  else
-    print -r -- 'zsh: unavailable; syntax checks skipped'
+
+      if (( $+commands[chafa] )); then
+        print -r -- '  [available] Chafa will independently auto-detect supported graphics protocols.'
+      fi
+    fi
   fi
 
-  if (( $+functions[completion-doctor] )); then
-    completion-doctor >/dev/null 2>&1 || rc=1
+  # Show package-manager hints for the image/text preview stack without
+  # installing or changing anything.
+  if [[ $mode == --all || $mode == --deps || $mode == --cat || $mode == --probe ]]; then
+    if (( ! $+commands[file] || ! $+commands[bat] || ! $+commands[chafa] || ! $+commands[pdftotext] || (! $+commands[magick] && ! $+commands[identify]) )); then
+      print
+      print -r -- 'Optional preview packages (install only what you need):'
+      if (( $+commands[apt] )); then
+        print -r -- '  Debian/Ubuntu: sudo apt install file bat chafa poppler-utils imagemagick'
+      elif (( $+commands[pacman] )); then
+        print -r -- '  Arch:          sudo pacman -S file bat chafa poppler imagemagick'
+      elif (( $+commands[dnf] )); then
+        print -r -- '  Fedora:        sudo dnf install file bat chafa poppler-utils ImageMagick'
+      elif (( $+commands[zypper] )); then
+        print -r -- '  openSUSE:      sudo zypper install file bat chafa poppler-tools ImageMagick'
+      elif (( $+commands[pkg] )) && [[ ${PREFIX:-} == *com.termux* ]]; then
+        print -r -- '  Termux:        pkg install file bat chafa poppler imagemagick'
+      elif (( $+commands[apk] )); then
+        print -r -- '  Alpine:        doas apk add file bat chafa poppler-utils imagemagick'
+      else
+        print -r -- '  Package manager not recognized; install file, bat, chafa, poppler and ImageMagick from your distro.'
+      fi
+    fi
   fi
 
+  # Full configuration checks are kept out of --deps/--cat so those modes are
+  # quick and focused. They are read-only and never rewrite generated files.
+  if [[ $mode == --all ]]; then
+    print
+    print -r -- 'Configuration syntax'
+    if (( $+commands[zsh] )); then
+      files=(
+        "$ZDOTDIR/.zshenv"
+        "$ZDOTDIR/.zshrc"
+        "$ZIM_CONFIG_FILE"
+        "$HOME/.p10k.zsh"
+      )
+      for file in "${files[@]}"; do
+        if [[ -r $file ]]; then
+          if command zsh -n -- "$file"; then
+            print -r -- "  [OK]       zsh -n $file"
+          else
+            print -r -- "  [FAILED]   zsh -n $file"
+            rc=1
+          fi
+        else
+          print -r -- "  [missing]  $file"
+        fi
+      done
+    else
+      print -r -- '  [skipped]  zsh executable unavailable for syntax checks'
+    fi
+
+    print
+    print -r -- 'Prompt bootstrap'
+    if [[ -r "$ZIM_HOME/init.zsh" ]]; then
+      print -r -- "  [OK]       zim init: $ZIM_HOME/init.zsh"
+    else
+      print -r -- "  [missing]  zim init: run setup.sh (or zimfw install)"
+      rc=1
+    fi
+    if [[ -d "$ZIM_HOME/modules/powerlevel10k" ]]; then
+      print -r -- '  [OK]       powerlevel10k module installed'
+    else
+      print -r -- '  [missing]  powerlevel10k module: run zimfw install'
+      rc=1
+    fi
+    if (( $+functions[p10k] )); then
+      print -r -- '  [OK]       p10k loaded in this shell'
+    else
+      print -r -- '  [warning]  p10k not loaded in this shell (native prompt in use)'
+    fi
+
+    if (( $+functions[completion-doctor] )); then
+      completion-doctor >/dev/null 2>&1 || {
+        print -r -- '  [warning]  completion-doctor reported an issue'
+        rc=1
+      }
+    fi
+  fi
+
+  print
+  print -r -- 'Doctor finished. Missing optional tools do not prevent shell startup.'
   return $rc
 }
 
@@ -4902,41 +5307,55 @@ alias zshdoctor='shell-doctor'
 <details>
 <summary><h3>08 · Migration notes</h3></summary>
 
+### v29 · Content-aware cat & terminal image detection
+
+The `cat` wrapper now classifies files from magic bytes and MIME metadata rather than trusting filename extensions. It recognizes common image signatures even when files are extensionless or mislabeled, resolves MIME with ~file~/libmagic, and uses MIME hints for syntax highlighting of extensionless or misnamed source files. Image rendering actively probes Kitty graphics support with `icat` when available (including Kitty-protocol-compatible terminals), then lets Chafa select Kitty, iTerm2, Sixel, or symbol output automatically. Text uses `bat` with paging disabled; pipes, redirections, stdin, and cat flags retain native `cat` behavior.
+
+### v30 · Binary-safe cat, broader image recognition & dependency doctor
+
+The content-aware `cat` now uses signature checks, libmagic MIME detection, SVG content inspection, and optional ImageMagick identification to recognize images without trusting filename extensions. Generic/unknown binary files no longer fall through to text rendering: Chafa gets a safe decode attempt, then `cat` reports the detected file type instead of dumping binary bytes. Image rendering probes Kitty support only when the Kitty client is installed; Chafa's automatic protocol selection and passthrough are the preferred cross-terminal fallback. If no image renderer is available, the image is identified but never printed as raw bytes.
+
+`shell-doctor` now reports core utilities, optional integrations, and the tools used by `cat`; `shell-doctor --cat` focuses on preview dependencies, `--deps` shows the dependency report, and `--probe` tests Kitty graphics support in the current interactive terminal. It is read-only and never installs packages.
+
+### v31 · Atuin on PATH, kitty TERM, prompt bootstrap check & zim install in setup.sh
+
+Atuin's bin directory is now added to PATH before its integration is checked, so Ctrl-R history search loads even when the installer's env line is missing. Inside kitty the shell sets TERM=xterm-kitty explicitly; other terminals keep the TERM they set. shell-doctor now reports whether the zim bootstrap and Powerlevel10k are present and loaded, so a missing prompt shows up at a glance. setup.sh installs zim itself and runs zimfw against the repo's zimrc; it no longer depends on a first-launch bootstrap that never downloaded zim.
+
 ### Compatibility audit
 
 The rebuild is intentionally conservative about removal: framework migrations and unsafe command shadowing are replaced, but personal utility functions remain unless they were explicitly retired. The legacy interactive encouragement helper is intentionally not carried forward. NVM and RVM are not removed; they are capability-gated lazy compatibility layers.
 
-The original custom history file is restored unconditionally at \`\$XDG<sub>CONFIGHOME</sub>/zsh/history\`, and the original HISTSIZE/SAVEHIST/EXTENDED<sub>HISTORY</sub> behavior is restored. The original custom \`.zsh<sub>functions</sub>\` autoload path and legacy PATH additions are also retained conditionally.
+The original custom history file is restored unconditionally at `$XDG_CONFIG_HOME/zsh/history`, and the original HISTSIZE/SAVEHIST/EXTENDED_HISTORY behavior is restored. The original custom `.zsh_functions` autoload path and legacy PATH additions are also retained conditionally.
 
-Compatibility notes: the old \`lazynvm\` entrypoint was renamed to \`<sub>rexloadnvm</sub>\`, but its lazy behavior was retained and is now strictly gated on a real \`nvm.sh\`. The old \`open\` helper was moved to \`rex-open\` so native platform \`open\` is never shadowed; \`fzfopen\`, \`fzfo\`, and \`ofzf\` were restored as compatibility aliases. The manual ssh-agent bootstrap was delegated to Zim's \`ssh\` module. The old generic \`command\` alias and the old Termux \`mpv=xdg-open\` plus \`TERM=kitty\` behavior were removed because they could break normal shell commands.
+Compatibility notes: the old `lazynvm` entrypoint was renamed to `_rex_load_nvm`, but its lazy behavior was retained and is now strictly gated on a real `nvm.sh`. The old `open` helper was moved to `rex-open` so native platform `open` is never shadowed; `fzfopen`, `fzfo`, and `ofzf` were restored as compatibility aliases. The manual ssh-agent bootstrap was delegated to Zim's `ssh` module. The old generic `command` alias and the old Termux `mpv=xdg-open` plus `TERM=kitty` behavior were removed because they could break normal shell commands.
 
-The Zim \`k\` module is deliberately not loaded unconditionally because its kubectl-completion initialization is inappropriate on machines where kubectl is absent. A command-gated kubectl completion/alias block is used instead.
+The Zim `k` module is deliberately not loaded unconditionally because its kubectl-completion initialization is inappropriate on machines where kubectl is absent. A command-gated kubectl completion/alias block is used instead.
 
 This generation keeps Zim as the self-managing framework and uses Powerlevel10k as its optimized prompt engine. Components are modernized where there is a clear replacement; legacy behavior with no better maintained equivalent is kept as a small standalone function rather than pulling the entire old framework back in.
 
 - ****Oh My Zsh**** → removed as a framework; selected behaviors are reimplemented locally.
 - ****P10k**** → restored as the native prompt renderer and managed by Zim.
-- ****zsh-syntax-highlighting**** → ****fast-syntax-highlighting (F-Sy-H)****; \`zsh-patina\` is documented as an optional faster daemon alternative but is not forced because it requires a separate binary lifecycle.
+- ****zsh-syntax-highlighting**** → ****fast-syntax-highlighting (F-Sy-H)****; `zsh-patina` is documented as an optional faster daemon alternative but is not forced because it requires a separate binary lifecycle.
 - ****NVM / RVM / asdf / pyenv-style activation**** → ****mise**** first; NVM/RVM are lazy compatibility layers only when their real entrypoints exist.
 - ****z**** → ****zoxide****.
 - ****fzf-tab**** → current upstream tree installed by Zim, explicitly initialized after compinit.
 - ****completion**** → Zim no longer owns compinit; Rex Shell initializes it deterministically.
 - ****Carapace**** → cross-shell CLI completion catalog, including Android/ADB tooling when the installed spec set provides it.
 - ****generic –help completion**** → adaptive last-resort parser for local/unknown CLIs without a native completion spec.
-- ****exa**** → ****eza**** through Zim's \`exa\` module; legacy helper names now route to eza first.
-- ****history search**** → ****Atuin**** on Ctrl-R; the original \`\$XDG<sub>CONFIGHOME</sub>/zsh/history\` is restored as the primary HISTFILE and imported once into Atuin.
+- ****exa**** → ****eza**** through Zim's `exa` module; legacy helper names now route to eza first.
+- ****history search**** → ****Atuin**** on Ctrl-R; the original `$XDG_CONFIG_HOME/zsh/history` is restored as the primary HISTFILE and imported once into Atuin.
 - ****Git pager**** → ****delta****.
 - ****structural Git diff**** → ****difftastic****.
 - ****interactive Git UI**** → ****lazygit**** when installed.
-- ****terminal file manager**** → ****Yazi**** when installed, while \`openfzf\` remains available.
-- ****Taskwarrior UI**** → ****taskwarrior-tui**** when installed; \`task\` itself remains untouched.
-- ****neofetch/cpufetch**** → ****fastfetch**** when installed; old \`fetch\` remains as a fallback alias.
-- ****tiv**** image previews → ****kitty icat / chafa**** when installed, with tiv fallback.
+- ****terminal file manager**** → ****Yazi**** when installed, while `openfzf` remains available.
+- ****Taskwarrior UI**** → ****taskwarrior-tui**** when installed; `task` itself remains untouched.
+- ****neofetch/cpufetch**** → ****fastfetch**** when installed; old `fetch` remains as a fallback alias.
+- ****Image-aware cat**** → content-signature/MIME detection, Kitty `icat` protocol probe, Chafa auto-protocol selection, then `viu~/~img2txt~/native ~cat`.
 - ****OMZ battery plugin**** → P10k battery segment.
 - ****OMZ sudo/web-search/systemd helpers**** → native standalone Zsh replacements in this source.
-- ****Termux global completion**** → conditionally bypass Zim's completion module when Termux has already initialized \`<sub>comps</sub>\`, then rebuild completion once after Zim adds its completion paths.
-- ****Termux \`ls\` compatibility**** → list aliases no longer assume \`/bin/ls\`; they use the shell-resolved \`ls\`/eza path.
-- ****Kubernetes \`k\` module**** → removed from unconditional Zim startup; kubectl aliases/completion are now command-gated so a machine without kubectl stays silent.
+- ****Termux global completion**** → conditionally bypass Zim's completion module when Termux has already initialized `_comps`, then rebuild completion once after Zim adds its completion paths.
+- ****Termux `ls` compatibility**** → list aliases no longer assume `/bin/ls`; they use the shell-resolved ~ls~/eza path.
+- ****Kubernetes `k` module**** → removed from unconditional Zim startup; kubectl aliases/completion are now command-gated so a machine without kubectl stays silent.
 - ****Prompt integrations**** → command-gated in P10k as well: Kubernetes, Terraform/OpenTofu, AWS, Azure, GCloud, direnv, and Nix are only placed in the prompt when their underlying tooling exists.
 
 </details>

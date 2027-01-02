@@ -1,7 +1,7 @@
 #!/usr/bin/env zsh
 #!/usr/bin/env zsh
 
-# Rex Shell 2026 v30 — Powerlevel10k
+# Rex Shell 2026 v31 — Powerlevel10k
 #
 # Three-line layout, intentionally information-dense but not noisy:
 #   1. identity + non-project session state / network identity

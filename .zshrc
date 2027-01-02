@@ -27,6 +27,9 @@ export ZO_DATA_DIR="$XDG_DATA_HOME/zoxide"
 export ZIM_HOME="${ZIM_HOME:-$XDG_DATA_HOME/zim}"
 export ZIM_CONFIG_FILE="${ZIM_CONFIG_FILE:-$ZDOTDIR/zimrc}"
 
+# Inside kitty, use kitty's own TERM value (xterm-kitty). Other terminals keep theirs.
+[[ -n ${KITTY_WINDOW_ID:-} ]] && export TERM=xterm-kitty
+
 # Canonical history location: keep the original XDG config path exactly.
 export HISTFILE="$XDG_CONFIG_HOME/zsh/history"
 mkdir -p "${HISTFILE:h}"
@@ -239,6 +242,10 @@ if (( $+commands[kubectl] )); then
   source <(kubectl completion zsh) 2>/dev/null || true
   (( $+functions[compdef] )) && compdef k=kubectl 2>/dev/null || true
 fi
+
+# Atuin installs to ~/.atuin/bin. Put it on PATH before the command check below,
+# or the integration silently never loads.
+[[ -d $HOME/.atuin/bin ]] && path=("$HOME/.atuin/bin" $path)
 
 # Atuin — structured searchable command history.
 if (( $+commands[atuin] )); then
@@ -3161,7 +3168,7 @@ shell-doctor() {
       ;;
   esac
 
-  print -r -- 'Rex Shell 2026 — dependency doctor v30'
+  print -r -- 'Rex Shell 2026 — dependency doctor v31'
   print -r -- '─────────────────────────────────────────'
 
   if [[ $mode == --all || $mode == --deps ]]; then
@@ -3293,6 +3300,26 @@ shell-doctor() {
       print -r -- '  [skipped]  zsh executable unavailable for syntax checks'
     fi
 
+    print
+    print -r -- 'Prompt bootstrap'
+    if [[ -r "$ZIM_HOME/init.zsh" ]]; then
+      print -r -- "  [OK]       zim init: $ZIM_HOME/init.zsh"
+    else
+      print -r -- "  [missing]  zim init: run setup.sh (or zimfw install)"
+      rc=1
+    fi
+    if [[ -d "$ZIM_HOME/modules/powerlevel10k" ]]; then
+      print -r -- '  [OK]       powerlevel10k module installed'
+    else
+      print -r -- '  [missing]  powerlevel10k module: run zimfw install'
+      rc=1
+    fi
+    if (( $+functions[p10k] )); then
+      print -r -- '  [OK]       p10k loaded in this shell'
+    else
+      print -r -- '  [warning]  p10k not loaded in this shell (native prompt in use)'
+    fi
+
     if (( $+functions[completion-doctor] )); then
       completion-doctor >/dev/null 2>&1 || {
         print -r -- '  [warning]  completion-doctor reported an issue'
@@ -3307,5 +3334,3 @@ shell-doctor() {
 }
 
 alias zshdoctor='shell-doctor'
-
-. "$HOME/.atuin/bin/env"
