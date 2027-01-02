@@ -30,6 +30,13 @@ export ZIM_CONFIG_FILE="${ZIM_CONFIG_FILE:-$ZDOTDIR/zimrc}"
 # Inside kitty, use kitty's own TERM value (xterm-kitty). Other terminals keep theirs.
 [[ -n ${KITTY_WINDOW_ID:-} ]] && export TERM=xterm-kitty
 
+# Terminal types forwarded over ssh (xterm-ghostty, xterm-kitty, ...) often have
+# no terminfo entry on the remote machine, which breaks line editing. Fall back
+# to a type that exists.
+if [[ -n ${TERM:-} ]] && ! infocmp "$TERM" >/dev/null 2>&1; then
+  export TERM=xterm-256color
+fi
+
 # Canonical history location: keep the original XDG config path exactly.
 export HISTFILE="$XDG_CONFIG_HOME/zsh/history"
 mkdir -p "${HISTFILE:h}"

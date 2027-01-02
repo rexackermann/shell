@@ -12,7 +12,7 @@ Neon prompt · distro/CPU-aware segments · incognito history · optional-deps t
   <img alt="last commit" src="https://img.shields.io/github/last-commit/rexackermann/shell?style=for-the-badge">
 </p>
 
-<p align="center"><code>v31</code> · 5,453 lines · 85 code blocks · 126 functions · 90 aliases</p>
+<p align="center"><code>v31</code> · 5,460 lines · 85 code blocks · 126 functions · 90 aliases</p>
 
 > GitHub does not render Org files directly, so this README is **generated from
 > [`zshrc.org`](zshrc.org)** by CI on every push. The sections below are that file, collapsed.
@@ -292,6 +292,13 @@ export ZIM_CONFIG_FILE="${ZIM_CONFIG_FILE:-$ZDOTDIR/zimrc}"
 
 # Inside kitty, use kitty's own TERM value (xterm-kitty). Other terminals keep theirs.
 [[ -n ${KITTY_WINDOW_ID:-} ]] && export TERM=xterm-kitty
+
+# Terminal types forwarded over ssh (xterm-ghostty, xterm-kitty, ...) often have
+# no terminfo entry on the remote machine, which breaks line editing. Fall back
+# to a type that exists.
+if [[ -n ${TERM:-} ]] && ! infocmp "$TERM" >/dev/null 2>&1; then
+  export TERM=xterm-256color
+fi
 
 # Canonical history location: keep the original XDG config path exactly.
 export HISTFILE="$XDG_CONFIG_HOME/zsh/history"
