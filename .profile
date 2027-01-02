@@ -51,5 +51,3 @@ export XMODIFIERS=@im=ibus
 export QT_IM_MODULE=ibus
 export XIM_PROGRAM="/usr/bin/ibus-daemon -drx"
 [ -r "${CARGO_HOME:-$HOME/.local/share/cargo}/env" ] && . "${CARGO_HOME:-$HOME/.local/share/cargo}/env"
-
-. "$HOME/.atuin/bin/env"
