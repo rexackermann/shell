@@ -4,7 +4,7 @@ Neon prompt · distro/CPU-aware segments · incognito history · optional-deps t
 
 <p align="center">
   <a href="https://github.com/rexackermann/shell/actions/workflows/build.yml"><img alt="build" src="https://img.shields.io/github/actions/workflow/status/rexackermann/shell/build.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=build"></a>
-  <img alt="zsh" src="https://img.shields.io/badge/zsh-5.9%2B-89e051?style=for-the-badge&logo=gnubash&logoColor=white">
+  <img alt="zsh" src="https://img.shields.io/badge/zsh-tested%205.9-89e051?style=for-the-badge&logo=gnubash&logoColor=white">
   <img alt="zim" src="https://img.shields.io/badge/framework-Zim-ff69b4?style=for-the-badge">
   <img alt="p10k" src="https://img.shields.io/badge/prompt-Powerlevel10k-00afff?style=for-the-badge">
   <img alt="org" src="https://img.shields.io/badge/source-Org%20Babel-77aa99?style=for-the-badge&logo=gnuemacs&logoColor=white">
@@ -12,9 +12,9 @@ Neon prompt · distro/CPU-aware segments · incognito history · optional-deps t
   <img alt="last commit" src="https://img.shields.io/github/last-commit/rexackermann/shell?style=for-the-badge">
 </p>
 
-<p align="center"><code>v30</code> · 5,419 lines · 85 code blocks · 126 functions · 90 aliases</p>
+<p align="center"><code>v31</code> · 5,457 lines · 85 code blocks · 126 functions · 90 aliases</p>
 
-> GitHub's Org renderer is down at the moment, so this README is **generated from
+> GitHub does not render Org files directly, so this README is **generated from
 > [`zshrc.org`](zshrc.org)** by CI on every push. The sections below are that file, collapsed.
 
 ## ⚡ Install
@@ -24,7 +24,8 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/rexackermann/shell/main/
 ```
 
 Clones to `~/.config/zsh` and links `~/.zshenv`, `~/.profile` and `~/.p10k.zsh`.
-Zim and Powerlevel10k install themselves on first start.
+`setup.sh` installs zim and runs zim's installer against the repo's `zimrc`, which pulls in
+Powerlevel10k. Start a new shell with `exec zsh` afterwards.
 
 ## 🧭 How it fits together
 
@@ -53,7 +54,7 @@ Click a section to expand it.
 
 ### User ~/.zshenv
 
-This tiny bootstrap must exist before any global interactive \`zshrc\` can run. On Termux, Debian-like systems, and other distributions that initialize completion globally, it asks the global startup code to leave completion to this configuration. Completion itself is initialized explicitly later, after the completion function path has been assembled. The main Zsh configuration remains under \`\$ZDOTDIR\`.
+This tiny bootstrap must exist before any global interactive `zshrc` can run. On Termux, Debian-like systems, and other distributions that initialize completion globally, it asks the global startup code to leave completion to this configuration. Completion itself is initialized explicitly later, after the completion function path has been assembled. The main Zsh configuration remains under `$ZDOTDIR`.
 
 ``` shell
 
@@ -73,7 +74,7 @@ fi
 
 ### \$ZDOTDIR/.zshenv
 
-The XDG-local copy is intentionally tiny: this is the file Zsh reads directly when \`ZDOTDIR=\$HOME/.config/zsh\` is already exported by the launcher.
+The XDG-local copy is intentionally tiny: this is the file Zsh reads directly when `ZDOTDIR=$HOME/.config/zsh` is already exported by the launcher.
 
 ``` shell
 
@@ -89,7 +90,7 @@ export skip_global_compinit
 
 ### ~/.profile
 
-Login-shell environment (XDG layout, toolchain homes, PATH additions). Generated from this file to \`~/.config/zsh/.profile\` and symlinked to \`~/.profile\` by \`setup.sh\`. \`GNUPGHOME\` deliberately lives under \`\$XDG<sub>DATAHOME</sub>\`, outside this repository.
+Login-shell environment (XDG layout, toolchain homes, PATH additions). Generated from this file to `~/.config/zsh/.profile` and symlinked to `~/.profile` by `setup.sh`. `GNUPGHOME` deliberately lives under `$XDG_DATA_HOME`, outside this repository.
 
 ``` shell
 
@@ -288,6 +289,9 @@ export ZO_DATA_DIR="$XDG_DATA_HOME/zoxide"
 
 export ZIM_HOME="${ZIM_HOME:-$XDG_DATA_HOME/zim}"
 export ZIM_CONFIG_FILE="${ZIM_CONFIG_FILE:-$ZDOTDIR/zimrc}"
+
+# Inside kitty, use kitty's own TERM value (xterm-kitty). Other terminals keep theirs.
+[[ -n ${KITTY_WINDOW_ID:-} ]] && export TERM=xterm-kitty
 
 # Canonical history location: keep the original XDG config path exactly.
 export HISTFILE="$XDG_CONFIG_HOME/zsh/history"
@@ -572,6 +576,10 @@ if (( $+commands[kubectl] )); then
   (( $+functions[compdef] )) && compdef k=kubectl 2>/dev/null || true
 fi
 
+# Atuin installs to ~/.atuin/bin. Put it on PATH before the command check below,
+# or the integration silently never loads.
+[[ -d $HOME/.atuin/bin ]] && path=("$HOME/.atuin/bin" $path)
+
 # Atuin — structured searchable command history.
 if (( $+commands[atuin] )); then
   export ATUIN_NOBIND="${ATUIN_NOBIND:-true}"
@@ -792,7 +800,7 @@ fi
 
 #!/usr/bin/env zsh
 
-# Rex Shell 2026 v30 — Powerlevel10k
+# Rex Shell 2026 v31 — Powerlevel10k
 #
 # Three-line layout, intentionally information-dense but not noisy:
 #   1. identity + non-project session state / network identity
@@ -1938,10 +1946,10 @@ The completion stack is intentionally layered rather than tied to one framework:
 
 1.  Zsh native completion remains the foundation and preserves rich contextual behavior already present on the system.
 2.  fzf-tab replaces the old selection menu with an interactive fuzzy UI and previews.
-3.  Carapace supplies maintained cross-shell completion specs for a large set of modern CLIs. Its Zsh integration is sourced only after \`compinit\`, so its \`compdef\` registrations are deterministic rather than racing startup.
-4.  \`<sub>rexhelpcomplete</sub>\` is a last-resort adaptive completer for commands without a native/Carapace spec. It asks the current command or subcommand for \`–help\` (then \`-h\`) and extracts options plus subcommands from the output.
+3.  Carapace supplies maintained cross-shell completion specs for a large set of modern CLIs. Its Zsh integration is sourced only after `compinit`, so its `compdef` registrations are deterministic rather than racing startup.
+4.  `_rex_help_complete` is a last-resort adaptive completer for commands without a native/Carapace spec. It asks the current command or subcommand for `--help` (then `-h`) and extracts options plus subcommands from the output.
 
-This gives commands such as \`adb\`, \`fastboot\`, \`avdmanager\`, \`sdkmanager\`, \`git\`, \`kubectl\`, \`docker\`, \`gh\`, \`cargo\`, \`npm\`, and many others a richer path when Carapace is installed, while unknown/local tools can still expose useful flag completion from their own help text.
+This gives commands such as `adb`, `fastboot`, `avdmanager`, `sdkmanager`, `git`, `kubectl`, `docker`, `gh`, `cargo`, `npm`, and many others a richer path when Carapace is installed, while unknown/local tools can still expose useful flag completion from their own help text.
 
 ``` shell
 
@@ -2173,7 +2181,7 @@ fi
 
 #### Exa / eza
 
-Zim's \`exa\` module handles eza/exa defaults. Keep the historical \`lc\` alias for compatibility, but prefer the modern eza binary when it exists.
+Zim's `exa` module handles eza/exa defaults. Keep the historical `lc` alias for compatibility, but prefer the modern eza binary when it exists.
 
 ``` shell
 
@@ -2187,7 +2195,7 @@ fi
 
 #### Runtime manager migration / NVM compatibility
 
-Mise is the primary Node/runtime manager. NVM remains available on demand for legacy projects, but it is never sourced during normal shell startup when mise is present. Existing NVM-installed Node versions can be imported into mise with \`mise sync node –nvm\` when desired.
+Mise is the primary Node/runtime manager. NVM remains available on demand for legacy projects, but it is never sourced during normal shell startup when mise is present. Existing NVM-installed Node versions can be imported into mise with `mise sync node --nvm` when desired.
 
 ``` shell
 
@@ -2826,7 +2834,7 @@ c() {
 
 - Usage
 
-center<sub>text</sub> "Something I want to print" "~" center<sub>text</sub> "Something I want to print" "=" 6))" "\$padding"
+center_text "Something I want to print" "~" center_text "Something I want to print" "=" 6))" "\$padding"
 
 ``` shell
 
@@ -3656,7 +3664,7 @@ ccr() {
 
 To make it work Copy it to the desired directory Give permission : chmod +x folder-encryption-close.sh Run Script : ./folder-encryption-close.sh
 
-Safe by default: source files are NOT deleted. The command writes an encrypted archive and creates a local \`open\` helper for decryption.
+Safe by default: source files are NOT deleted. The command writes an encrypted archive and creates a local `open` helper for decryption.
 
 To get the files back run the open script : ./open
 
@@ -4738,7 +4746,7 @@ loop() {
 
 ### Restored personal aliases & helpers
 
-Carried over unchanged from the previous generation. (\`mpv=xdg-open\`, the generic \`command\` alias and the Oh My Zsh helpers stay retired; see Migration notes.)
+Carried over unchanged from the previous generation. (`mpv=xdg-open`, the generic `command` alias and the Oh My Zsh helpers stay retired; see Migration notes.)
 
 ``` shell
 
@@ -4800,7 +4808,7 @@ fi
 
 ### SSH agent
 
-Zim's \`ssh\` module owns ssh-agent discovery/loading.
+Zim's `ssh` module owns ssh-agent discovery/loading.
 
 ``` shell
 
@@ -5041,7 +5049,7 @@ fi
 
 ### Completion keybindings
 
-The old zsh-autocomplete integration is replaced by native Zsh completion + fzf-tab + Carapace + an adaptive \`–help\` fallback. The familiar Tab/Shift-Tab menu behavior is retained, with richer fuzzy previews.
+The old zsh-autocomplete integration is replaced by native Zsh completion + fzf-tab + Carapace + an adaptive `--help` fallback. The familiar Tab/Shift-Tab menu behavior is retained, with richer fuzzy previews.
 
 ``` shell
 
@@ -5078,7 +5086,7 @@ zstyle ':completion:*' list-colors "${(s.:.)LS_COLORS}" 'ma=7;1'
 
 ### Completion doctor compatibility alias
 
-The full completion doctor now lives beside the Smart completion engine. Keep the historical \`comp-doctor\` command as a compatibility wrapper without reinitializing compinit from the maintenance section.
+The full completion doctor now lives beside the Smart completion engine. Keep the historical `comp-doctor` command as a compatibility wrapper without reinitializing compinit from the maintenance section.
 
 ``` shell
 
@@ -5126,7 +5134,7 @@ shell-doctor() {
       ;;
   esac
 
-  print -r -- 'Rex Shell 2026 — dependency doctor v30'
+  print -r -- 'Rex Shell 2026 — dependency doctor v31'
   print -r -- '─────────────────────────────────────────'
 
   if [[ $mode == --all || $mode == --deps ]]; then
@@ -5258,6 +5266,26 @@ shell-doctor() {
       print -r -- '  [skipped]  zsh executable unavailable for syntax checks'
     fi
 
+    print
+    print -r -- 'Prompt bootstrap'
+    if [[ -r "$ZIM_HOME/init.zsh" ]]; then
+      print -r -- "  [OK]       zim init: $ZIM_HOME/init.zsh"
+    else
+      print -r -- "  [missing]  zim init: run setup.sh (or zimfw install)"
+      rc=1
+    fi
+    if [[ -d "$ZIM_HOME/modules/powerlevel10k" ]]; then
+      print -r -- '  [OK]       powerlevel10k module installed'
+    else
+      print -r -- '  [missing]  powerlevel10k module: run zimfw install'
+      rc=1
+    fi
+    if (( $+functions[p10k] )); then
+      print -r -- '  [OK]       p10k loaded in this shell'
+    else
+      print -r -- '  [warning]  p10k not loaded in this shell (native prompt in use)'
+    fi
+
     if (( $+functions[completion-doctor] )); then
       completion-doctor >/dev/null 2>&1 || {
         print -r -- '  [warning]  completion-doctor reported an issue'
@@ -5281,49 +5309,53 @@ alias zshdoctor='shell-doctor'
 
 ### v29 · Content-aware cat & terminal image detection
 
-The \`cat\` wrapper now classifies files from magic bytes and MIME metadata rather than trusting filename extensions. It recognizes common image signatures even when files are extensionless or mislabeled, resolves MIME with \`file\`/libmagic, and uses MIME hints for syntax highlighting of extensionless or misnamed source files. Image rendering actively probes Kitty graphics support with \`icat\` when available (including Kitty-protocol-compatible terminals), then lets Chafa select Kitty, iTerm2, Sixel, or symbol output automatically. Text uses \`bat\` with paging disabled; pipes, redirections, stdin, and cat flags retain native \`cat\` behavior.
+The `cat` wrapper now classifies files from magic bytes and MIME metadata rather than trusting filename extensions. It recognizes common image signatures even when files are extensionless or mislabeled, resolves MIME with ~file~/libmagic, and uses MIME hints for syntax highlighting of extensionless or misnamed source files. Image rendering actively probes Kitty graphics support with `icat` when available (including Kitty-protocol-compatible terminals), then lets Chafa select Kitty, iTerm2, Sixel, or symbol output automatically. Text uses `bat` with paging disabled; pipes, redirections, stdin, and cat flags retain native `cat` behavior.
 
 ### v30 · Binary-safe cat, broader image recognition & dependency doctor
 
-The content-aware \`cat\` now uses signature checks, libmagic MIME detection, SVG content inspection, and optional ImageMagick identification to recognize images without trusting filename extensions. Generic/unknown binary files no longer fall through to text rendering: Chafa gets a safe decode attempt, then \`cat\` reports the detected file type instead of dumping binary bytes. Image rendering probes Kitty support only when the Kitty client is installed; Chafa's automatic protocol selection and passthrough are the preferred cross-terminal fallback. If no image renderer is available, the image is identified but never printed as raw bytes.
+The content-aware `cat` now uses signature checks, libmagic MIME detection, SVG content inspection, and optional ImageMagick identification to recognize images without trusting filename extensions. Generic/unknown binary files no longer fall through to text rendering: Chafa gets a safe decode attempt, then `cat` reports the detected file type instead of dumping binary bytes. Image rendering probes Kitty support only when the Kitty client is installed; Chafa's automatic protocol selection and passthrough are the preferred cross-terminal fallback. If no image renderer is available, the image is identified but never printed as raw bytes.
 
-\`shell-doctor\` now reports core utilities, optional integrations, and the tools used by \`cat\`; \`shell-doctor –cat\` focuses on preview dependencies, \`–deps\` shows the dependency report, and \`–probe\` tests Kitty graphics support in the current interactive terminal. It is read-only and never installs packages.
+`shell-doctor` now reports core utilities, optional integrations, and the tools used by `cat`; `shell-doctor --cat` focuses on preview dependencies, `--deps` shows the dependency report, and `--probe` tests Kitty graphics support in the current interactive terminal. It is read-only and never installs packages.
+
+### v31 · Atuin on PATH, kitty TERM, prompt bootstrap check & zim install in setup.sh
+
+Atuin's bin directory is now added to PATH before its integration is checked, so Ctrl-R history search loads even when the installer's env line is missing. Inside kitty the shell sets TERM=xterm-kitty explicitly; other terminals keep the TERM they set. shell-doctor now reports whether the zim bootstrap and Powerlevel10k are present and loaded, so a missing prompt shows up at a glance. setup.sh installs zim itself and runs zimfw against the repo's zimrc; it no longer depends on a first-launch bootstrap that never downloaded zim.
 
 ### Compatibility audit
 
 The rebuild is intentionally conservative about removal: framework migrations and unsafe command shadowing are replaced, but personal utility functions remain unless they were explicitly retired. The legacy interactive encouragement helper is intentionally not carried forward. NVM and RVM are not removed; they are capability-gated lazy compatibility layers.
 
-The original custom history file is restored unconditionally at \`\$XDG<sub>CONFIGHOME</sub>/zsh/history\`, and the original HISTSIZE/SAVEHIST/EXTENDED<sub>HISTORY</sub> behavior is restored. The original custom \`.zsh<sub>functions</sub>\` autoload path and legacy PATH additions are also retained conditionally.
+The original custom history file is restored unconditionally at `$XDG_CONFIG_HOME/zsh/history`, and the original HISTSIZE/SAVEHIST/EXTENDED_HISTORY behavior is restored. The original custom `.zsh_functions` autoload path and legacy PATH additions are also retained conditionally.
 
-Compatibility notes: the old \`lazynvm\` entrypoint was renamed to \`<sub>rexloadnvm</sub>\`, but its lazy behavior was retained and is now strictly gated on a real \`nvm.sh\`. The old \`open\` helper was moved to \`rex-open\` so native platform \`open\` is never shadowed; \`fzfopen\`, \`fzfo\`, and \`ofzf\` were restored as compatibility aliases. The manual ssh-agent bootstrap was delegated to Zim's \`ssh\` module. The old generic \`command\` alias and the old Termux \`mpv=xdg-open\` plus \`TERM=kitty\` behavior were removed because they could break normal shell commands.
+Compatibility notes: the old `lazynvm` entrypoint was renamed to `_rex_load_nvm`, but its lazy behavior was retained and is now strictly gated on a real `nvm.sh`. The old `open` helper was moved to `rex-open` so native platform `open` is never shadowed; `fzfopen`, `fzfo`, and `ofzf` were restored as compatibility aliases. The manual ssh-agent bootstrap was delegated to Zim's `ssh` module. The old generic `command` alias and the old Termux `mpv=xdg-open` plus `TERM=kitty` behavior were removed because they could break normal shell commands.
 
-The Zim \`k\` module is deliberately not loaded unconditionally because its kubectl-completion initialization is inappropriate on machines where kubectl is absent. A command-gated kubectl completion/alias block is used instead.
+The Zim `k` module is deliberately not loaded unconditionally because its kubectl-completion initialization is inappropriate on machines where kubectl is absent. A command-gated kubectl completion/alias block is used instead.
 
 This generation keeps Zim as the self-managing framework and uses Powerlevel10k as its optimized prompt engine. Components are modernized where there is a clear replacement; legacy behavior with no better maintained equivalent is kept as a small standalone function rather than pulling the entire old framework back in.
 
 - ****Oh My Zsh**** → removed as a framework; selected behaviors are reimplemented locally.
 - ****P10k**** → restored as the native prompt renderer and managed by Zim.
-- ****zsh-syntax-highlighting**** → ****fast-syntax-highlighting (F-Sy-H)****; \`zsh-patina\` is documented as an optional faster daemon alternative but is not forced because it requires a separate binary lifecycle.
+- ****zsh-syntax-highlighting**** → ****fast-syntax-highlighting (F-Sy-H)****; `zsh-patina` is documented as an optional faster daemon alternative but is not forced because it requires a separate binary lifecycle.
 - ****NVM / RVM / asdf / pyenv-style activation**** → ****mise**** first; NVM/RVM are lazy compatibility layers only when their real entrypoints exist.
 - ****z**** → ****zoxide****.
 - ****fzf-tab**** → current upstream tree installed by Zim, explicitly initialized after compinit.
 - ****completion**** → Zim no longer owns compinit; Rex Shell initializes it deterministically.
 - ****Carapace**** → cross-shell CLI completion catalog, including Android/ADB tooling when the installed spec set provides it.
 - ****generic –help completion**** → adaptive last-resort parser for local/unknown CLIs without a native completion spec.
-- ****exa**** → ****eza**** through Zim's \`exa\` module; legacy helper names now route to eza first.
-- ****history search**** → ****Atuin**** on Ctrl-R; the original \`\$XDG<sub>CONFIGHOME</sub>/zsh/history\` is restored as the primary HISTFILE and imported once into Atuin.
+- ****exa**** → ****eza**** through Zim's `exa` module; legacy helper names now route to eza first.
+- ****history search**** → ****Atuin**** on Ctrl-R; the original `$XDG_CONFIG_HOME/zsh/history` is restored as the primary HISTFILE and imported once into Atuin.
 - ****Git pager**** → ****delta****.
 - ****structural Git diff**** → ****difftastic****.
 - ****interactive Git UI**** → ****lazygit**** when installed.
-- ****terminal file manager**** → ****Yazi**** when installed, while \`openfzf\` remains available.
-- ****Taskwarrior UI**** → ****taskwarrior-tui**** when installed; \`task\` itself remains untouched.
-- ****neofetch/cpufetch**** → ****fastfetch**** when installed; old \`fetch\` remains as a fallback alias.
-- ****Image-aware cat**** → content-signature/MIME detection, Kitty \`icat\` protocol probe, Chafa auto-protocol selection, then \`viu\`/\`img2txt\`/native \`cat\`.
+- ****terminal file manager**** → ****Yazi**** when installed, while `openfzf` remains available.
+- ****Taskwarrior UI**** → ****taskwarrior-tui**** when installed; `task` itself remains untouched.
+- ****neofetch/cpufetch**** → ****fastfetch**** when installed; old `fetch` remains as a fallback alias.
+- ****Image-aware cat**** → content-signature/MIME detection, Kitty `icat` protocol probe, Chafa auto-protocol selection, then `viu~/~img2txt~/native ~cat`.
 - ****OMZ battery plugin**** → P10k battery segment.
 - ****OMZ sudo/web-search/systemd helpers**** → native standalone Zsh replacements in this source.
-- ****Termux global completion**** → conditionally bypass Zim's completion module when Termux has already initialized \`<sub>comps</sub>\`, then rebuild completion once after Zim adds its completion paths.
-- ****Termux \`ls\` compatibility**** → list aliases no longer assume \`/bin/ls\`; they use the shell-resolved \`ls\`/eza path.
-- ****Kubernetes \`k\` module**** → removed from unconditional Zim startup; kubectl aliases/completion are now command-gated so a machine without kubectl stays silent.
+- ****Termux global completion**** → conditionally bypass Zim's completion module when Termux has already initialized `_comps`, then rebuild completion once after Zim adds its completion paths.
+- ****Termux `ls` compatibility**** → list aliases no longer assume `/bin/ls`; they use the shell-resolved ~ls~/eza path.
+- ****Kubernetes `k` module**** → removed from unconditional Zim startup; kubectl aliases/completion are now command-gated so a machine without kubectl stays silent.
 - ****Prompt integrations**** → command-gated in P10k as well: Kubernetes, Terraform/OpenTofu, AWS, Azure, GCloud, direnv, and Nix are only placed in the prompt when their underlying tooling exists.
 
 </details>

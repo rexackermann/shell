@@ -4,7 +4,7 @@ Neon prompt · distro/CPU-aware segments · incognito history · optional-deps t
 
 <p align="center">
   <a href="https://github.com/rexackermann/shell/actions/workflows/build.yml"><img alt="build" src="https://img.shields.io/github/actions/workflow/status/rexackermann/shell/build.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=build"></a>
-  <img alt="zsh" src="https://img.shields.io/badge/zsh-5.9%2B-89e051?style=for-the-badge&logo=gnubash&logoColor=white">
+  <img alt="zsh" src="https://img.shields.io/badge/zsh-tested%205.9-89e051?style=for-the-badge&logo=gnubash&logoColor=white">
   <img alt="zim" src="https://img.shields.io/badge/framework-Zim-ff69b4?style=for-the-badge">
   <img alt="p10k" src="https://img.shields.io/badge/prompt-Powerlevel10k-00afff?style=for-the-badge">
   <img alt="org" src="https://img.shields.io/badge/source-Org%20Babel-77aa99?style=for-the-badge&logo=gnuemacs&logoColor=white">
@@ -14,7 +14,7 @@ Neon prompt · distro/CPU-aware segments · incognito history · optional-deps t
 
 <p align="center"><code>{{VERSION}}</code> · {{LINES}} lines · {{BLOCKS}} code blocks · {{FUNCS}} functions · {{ALIASES}} aliases</p>
 
-> GitHub's Org renderer is down at the moment, so this README is **generated from
+> GitHub does not render Org files directly, so this README is **generated from
 > [`zshrc.org`](zshrc.org)** by CI on every push. The sections below are that file, collapsed.
 
 ## ⚡ Install
@@ -24,7 +24,8 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/rexackermann/shell/main/
 ```
 
 Clones to `~/.config/zsh` and links `~/.zshenv`, `~/.profile` and `~/.p10k.zsh`.
-Zim and Powerlevel10k install themselves on first start.
+`setup.sh` installs zim and runs zim's installer against the repo's `zimrc`, which pulls in
+Powerlevel10k. Start a new shell with `exec zsh` afterwards.
 
 ## 🧭 How it fits together
 
